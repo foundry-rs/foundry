@@ -38,6 +38,9 @@ pub(crate) struct ChcBadQuery {
 pub(crate) struct ChcProblem {
     /// Fresh symbolic variables representing the loop-modified state at the header.
     pub(crate) state_vars: Vec<Symbol>,
+    /// Maximum symbol ID created before extracting loop transitions; any fresh non-state symbol
+    /// above this watermark causes CHC encoding to fail closed.
+    pub(crate) max_param_symbol_id: u32,
     /// Initial values of `state_vars` upon entering the loop header.
     pub(crate) init_values: Vec<SymExpr>,
     /// Pre-loop path constraints holding when first entering the loop header.
@@ -156,8 +159,6 @@ impl SmtLibSubprocessSolver {
 struct ClauseGuards {
     /// `Add(a, b)` expressions proven not to wrap `2^256` under this clause's constraints.
     no_overflow_adds: HashSet<SymExpr>,
-    /// `Sub(a, b)` expressions proven not to underflow (`a >= b`) under this clause's constraints.
-    no_underflow_subs: HashSet<SymExpr>,
     /// `(expr, factor)` pairs where `expr * factor < 2^256` is proven under this clause.
     no_overflow_const_muls: HashSet<(SymExpr, U256)>,
     /// Direct unsigned upper bounds `x <= hi` asserted in this clause.
@@ -170,7 +171,6 @@ impl ClauseGuards {
     fn from_constraints(constraints: &[SymBoolExpr]) -> Self {
         let mut guards = Self {
             no_overflow_adds: HashSet::default(),
-            no_underflow_subs: HashSet::default(),
             no_overflow_const_muls: HashSet::default(),
             upper_bounds: HashMap::default(),
             order_le: HashSet::default(),
@@ -285,9 +285,8 @@ impl ClauseGuards {
         false
     }
 
-    fn sub_no_underflow(&self, expr: &SymExpr, left: &SymExpr, right: &SymExpr) -> bool {
-        self.no_underflow_subs.contains(expr)
-            || self.order_le.contains(&(right.clone(), left.clone()))
+    fn sub_no_underflow(&self, left: &SymExpr, right: &SymExpr) -> bool {
+        self.order_le.contains(&(right.clone(), left.clone()))
     }
 
     fn const_mul_no_overflow(&self, base: &SymExpr, factor: U256) -> bool {
@@ -355,6 +354,9 @@ fn build_chc_smt(problem: &ChcProblem, timeout: Option<Duration>) -> Option<Stri
 
     let mut param_vars = param_set.into_iter().collect::<Vec<_>>();
     param_vars.sort_by_key(|sym| sym.id().get());
+    if param_vars.iter().any(|sym| sym.id().get() > problem.max_param_symbol_id) {
+        return None;
+    }
     let mut name_map = HashMap::<Symbol, String>::default();
     for (idx, &sym) in problem.state_vars.iter().enumerate() {
         name_map.insert(sym, format!("s_{idx}"));
@@ -671,7 +673,7 @@ impl ChcEncoder<'_> {
             SymBinOp::Sub => {
                 let l = self.encode_expr(left, depth)?;
                 let r = self.encode_expr(right, depth)?;
-                if self.guards.sub_no_underflow(expr, left, right) {
+                if self.guards.sub_no_underflow(left, right) {
                     Some(format!("(- {l} {r})"))
                 } else {
                     Some(format!("(mod (- {l} {r}) {WORD})"))

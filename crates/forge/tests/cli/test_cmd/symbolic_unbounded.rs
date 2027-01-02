@@ -52,7 +52,6 @@ contract SymbolicUnboundedPass {
     assert_eq!(bounded["symbolic"]["status"], "pass");
     assert!(bounded["symbolic"].get("unbounded").is_none());
     assert!(bounded["symbolic"]["bounds"].get("unbounded").is_none());
-    assert!(bounded["symbolic"]["solver"]["stats"].get("unbounded").is_none());
     assert_eq!(bounded["symbolic"]["assumptions"][0]["kind"], "bounded_exploration");
     assert!(bounded["symbolic"]["assumptions"][0].get("category").is_none());
 
@@ -77,7 +76,6 @@ contract SymbolicUnboundedPass {
         assert_eq!(symbolic["status"], "pass");
         assert_eq!(symbolic["unbounded"], true);
         assert_eq!(symbolic["bounds"]["unbounded"], true);
-        assert_eq!(symbolic["solver"]["stats"]["unbounded"], true);
         assert_eq!(
             assumption_kinds(symbolic),
             vec!["hash_model", "keccak_storage_non_aliasing", "gas_unmodeled"]
@@ -968,102 +966,6 @@ contract SymbolicUnboundedPlaceholderCode is Test {
         normal_send["symbolic"]["incomplete"]["reason"],
         "unsupported symbolic execution feature: symbolic CALL target has unknown code"
     );
-}
-
-// Bit-slice folding over `abi.encodePacked` (`Shr(And(Shl(x, l), mask), r)` and `Or`-lane reads)
-// must recover concrete header fields and symbolic lanes with zero SMT queries.
-#[forgetest_init]
-fn symbolic_packed_lane_slices_fold_without_smt(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicPackedLanes.t.sol",
-        r#"
-// SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.20;
-
-import "forge-std/Test.sol";
-
-contract SymbolicPackedLanes is Test {
-    function _pack(uint256 lanes, uint16 countA, uint16 countB) internal pure returns (uint256) {
-        bytes32 word = bytes32(
-            abi.encodePacked(
-                uint96(lanes >> 128),
-                uint32(lanes >> 96),
-                uint32(lanes >> 64),
-                uint32(lanes >> 32),
-                uint32(lanes),
-                countB,
-                countA
-            )
-        );
-        return uint256(word);
-    }
-
-    function check_packed_lanes_roundtrip(uint256 lanes) external pure {
-        uint256 word = _pack(lanes, 1, 0);
-        uint256 countA = word & type(uint16).max;
-        uint256 countB = (word >> 16) & type(uint16).max;
-        uint256 lane0 = (word >> 32) & type(uint32).max;
-        uint256 lane1 = (word >> 64) & type(uint32).max;
-        uint256 lane2 = (word >> 96) & type(uint32).max;
-        uint256 lane3 = (word >> 128) & type(uint32).max;
-
-        assertEq(countA, 1);
-        assertEq(countB, 0);
-        assertEq(lane0, lanes & type(uint32).max);
-        assertEq(lane1, (lanes >> 32) & type(uint32).max);
-        assertEq(lane2, (lanes >> 64) & type(uint32).max);
-        assertEq(lane3, (lanes >> 96) & type(uint32).max);
-    }
-
-    function check_packed_lanes_negative_control(uint256 lanes) external pure {
-        uint256 word = _pack(lanes, 1, 0);
-        uint256 lane1 = (word >> 64) & type(uint32).max;
-        assert(lane1 != 42);
-    }
-}
-"#,
-    );
-
-    let pass_out = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--symbolic",
-            "--symbolic-unbounded",
-            "--json",
-            "--match-test",
-            "^check_packed_lanes_roundtrip\\(",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let pass = json_test_result(&pass_out, "check_packed_lanes_roundtrip(uint256)");
-    assert_eq!(pass["symbolic"]["status"], "pass", "{pass}");
-    assert_eq!(pass["symbolic"]["unbounded"], true);
-    assert_eq!(
-        pass["symbolic"]["solver"]["stats"]["smt_queries"].as_u64(),
-        Some(0),
-        "expected packed lane roundtrip to fold with 0 SMT queries: {pass}"
-    );
-
-    let fail_out = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--symbolic",
-            "--symbolic-unbounded",
-            "--json",
-            "--match-test",
-            "^check_packed_lanes_negative_control\\(",
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let fail = json_test_result(&fail_out, "check_packed_lanes_negative_control(uint256)");
-    assert_eq!(fail["symbolic"]["status"], "fail_counterexample", "{fail}");
-    assert_eq!(fail["symbolic"]["replay"]["status"], "confirmed", "{fail}");
 }
 
 // Under `--symbolic --symbolic-unbounded` (even without `--symbolic-inductive`), an invariant

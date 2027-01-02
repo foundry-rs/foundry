@@ -212,7 +212,7 @@ impl SymbolicExecutor {
         Ok(())
     }
 
-    pub(super) fn storage_hook_calldata(
+    fn storage_hook_calldata(
         &mut self,
         selector: [u8; 4],
         words: impl IntoIterator<Item = SymExpr>,
@@ -239,7 +239,7 @@ impl SymbolicExecutor {
         SymCalldata::from_bytes(&mut self.cx, bytes)
     }
 
-    pub(super) fn invoke_storage_hook(
+    fn invoke_storage_hook(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
@@ -1333,17 +1333,15 @@ impl SymbolicExecutor {
                 self.reject_hooked_placeholder(state, state.storage_load_hooks.keys())?;
                 let key = state.stack.pop()?;
                 let storage_address = state.storage_address;
-                if let Some(trace) = &mut state.summary_trace {
+                if state.summary_trace.is_some() {
+                    self.resolve_folded_slot(executor, state, code, Some(storage_address), &key);
                     let (value, used_sym) =
                         state.world.summary_sload(&mut self.cx, storage_address, key.clone());
-                    if let Some(sym) = used_sym {
-                        trace.record_storage_read(sym, storage_address, key.clone());
+                    if let Some(sym) = used_sym
+                        && let Some(trace) = &mut state.summary_trace
+                    {
+                        trace.record_storage_read(sym, storage_address, key);
                     }
-                    trace.storage_ops.push(SummaryRawStorageOp::Load {
-                        account: storage_address,
-                        key,
-                        value: value.clone(),
-                    });
                     state.stack.push(value)?;
                 } else {
                     state.record_sload(state.storage_address, key.clone());
@@ -1390,14 +1388,8 @@ impl SymbolicExecutor {
                     let storage_address = state.storage_address;
                     let key = state.stack.pop()?;
                     let value = state.stack.pop()?;
-                    state.world.sstore(storage_address, key.clone(), value.clone());
-                    if let Some(trace) = &mut state.summary_trace {
-                        trace.storage_ops.push(SummaryRawStorageOp::Store {
-                            account: storage_address,
-                            key,
-                            value,
-                        });
-                    }
+                    self.resolve_folded_slot(executor, state, code, Some(storage_address), &key);
+                    state.world.sstore(storage_address, key, value);
                     return Ok(StepOutcome::Continue);
                 }
                 let mapping_hooks = state.mapping_storage_store_hooks.keys();
@@ -1487,16 +1479,22 @@ impl SymbolicExecutor {
                 }
                 let key = state.stack.pop()?;
                 let storage_address = state.storage_address;
-                if let Some(ctx) = &self.summary_extraction
-                    && let Some(trace) = &mut state.summary_trace
+                if let Some(transient_account) =
+                    self.summary_extraction.as_ref().map(|ctx| ctx.transient_account)
+                    && state.summary_trace.is_some()
                 {
+                    let storage = AccountStorage::Transient(storage_address);
+                    self.record_folded_access(executor, state, code, Some(storage), &key);
+                    self.defer_missed_alias();
                     let (value, used_sym) = state.world.summary_tload(
                         &mut self.cx,
                         storage_address,
-                        ctx.transient_account,
+                        transient_account,
                         key.clone(),
                     );
-                    if let Some(sym) = used_sym {
+                    if let Some(sym) = used_sym
+                        && let Some(trace) = &mut state.summary_trace
+                    {
                         trace.record_transient_read(sym, storage_address, key);
                     }
                     state.stack.push(value)?;
@@ -2508,7 +2506,7 @@ impl SymbolicExecutor {
 
     /// Registers the preimages of the constant slots that the access of `code` to `key` in
     /// `storage` explains, see [`FoldedSlots::record_access`].
-    fn record_folded_access(
+    pub(super) fn record_folded_access(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
@@ -2517,7 +2515,12 @@ impl SymbolicExecutor {
         key: &SymExpr,
     ) {
         // The storage of a symbolic address may turn out to be that of another account.
-        let storage = storage.filter(|_| state.world.has_own_storage(state.storage_address));
+        let storage = storage.filter(|storage| {
+            let account = match *storage {
+                AccountStorage::Persistent(account) | AccountStorage::Transient(account) => account,
+            };
+            state.world.has_own_storage(account)
+        });
         for key in self.selected_storage_keys(key) {
             self.folded_slots.record_access(
                 &mut self.cx,
@@ -2532,7 +2535,7 @@ impl SymbolicExecutor {
     }
 
     /// Defers an incomplete result when a symbolic key may name a folded slot with an unknown key.
-    fn defer_missed_alias(&mut self) {
+    pub(super) fn defer_missed_alias(&mut self) {
         if self.folded_slots.misses_alias(&mut self.cx, self.deadline) {
             self.defer_incomplete("folded mapping slot with an unknown key");
         }

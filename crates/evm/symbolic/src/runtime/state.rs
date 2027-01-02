@@ -952,18 +952,10 @@ impl SummaryPreReadRaw {
     }
 }
 
-/// One storage operation recorded during summary extraction.
-#[derive(Clone, Debug)]
-pub(crate) enum SummaryRawStorageOp {
-    Load { account: Address, key: SymExpr, value: SymExpr },
-    Store { account: Address, key: SymExpr, value: SymExpr },
-}
-
 /// Per-path summary extraction trace carried across symbolic branches.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SummaryPathTrace {
     pub(crate) pre_reads: Vec<SummaryPreReadRaw>,
-    pub(crate) storage_ops: Vec<SummaryRawStorageOp>,
     pub(crate) logs: Vec<SymbolicLog>,
 }
 
@@ -5828,7 +5820,8 @@ impl SymbolicWorld {
             self.legacy_failed_unmodeled |= self.arbitrary_storage_all
                 || self.arbitrary_storage_accounts.contains_key(&address)
                 || self.arbitrary_storage_copies.contains_key(&address)
-                || self.inductive_storage_accounts.contains_key(&address);
+                || self.inductive_storage_accounts.contains_key(&address)
+                || self.havoc_storage_epochs.contains_key(&address);
             // Forge copies only changed slots. Even a slot written then restored reads as zero.
             let key = SymExpr::constant(cx, slot);
             let base = self.storage_base(cx, executor, address, &key, Some(slot))?;

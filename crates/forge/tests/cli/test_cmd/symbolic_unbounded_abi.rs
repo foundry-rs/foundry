@@ -985,3 +985,45 @@ contract SymbolicUnboundedConsole {
         assert_eq!(result["symbolic"]["status"], status, "sig={sig} {result}");
     }
 }
+
+// When a failing `string` counterexample requires a non-ASCII leading byte (e.g. `>= 0x80`),
+// UTF-8 refinement extends the string length so Z3 can synthesize a valid multi-byte UTF-8
+// witness instead of reporting `Incomplete`.
+#[forgetest_init]
+fn symbolic_unbounded_abi_string_synthesizes_multibyte_utf8_counterexample(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnboundedMultibyteUtf8.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+contract SymbolicUnboundedMultibyteUtf8 {
+    function check_non_ascii_first_byte(string memory s) external pure {
+        bytes memory b = bytes(s);
+        if (b.length > 0 && uint8(b[0]) >= 0x80) {
+            assert(false);
+        }
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-unbounded",
+            "--symbolic-unbounded-abi",
+            "--json",
+            "--match-contract",
+            "SymbolicUnboundedMultibyteUtf8$",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "check_non_ascii_first_byte(string)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}

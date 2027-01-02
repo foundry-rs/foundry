@@ -594,40 +594,28 @@ pub(crate) fn power_of_two_shift(value: U256) -> Option<usize> {
     Some(value.bit_len() - 1)
 }
 
-pub(in crate::runtime::expr) fn const_masked_source(expr: &SymExpr) -> Option<(&SymExpr, U256)> {
+pub(in crate::runtime::expr) fn low_masked_source(expr: &SymExpr, bits: usize) -> Option<&SymExpr> {
     match expr.kind() {
-        SymExprKind::BinOp(SymBinOp::And, left, right) => Some((left, right.as_const()?)),
+        // `a & low_mask => a`.
+        SymExprKind::BinOp(SymBinOp::And, left, right)
+            if right.as_const().and_then(mask_low_bits) == Some(bits) =>
+        {
+            Some(left)
+        }
         _ => None,
     }
 }
 
-/// Returns whether `small` is guaranteed `<= large` unsigned because `small = base & m1` and
-/// `large` is `base` or `base & m2` with `m1 & m2 == m1`.
-pub(in crate::runtime::expr) fn is_const_mask_subset(small: &SymExpr, large: &SymExpr) -> bool {
-    let Some((small_base, small_mask)) = const_masked_source(small) else {
-        return false;
-    };
-    if small_base == large {
-        return true;
-    }
-    const_masked_source(large).is_some_and(|(large_base, large_mask)| {
-        small_base == large_base && (small_mask & large_mask) == small_mask
-    })
-}
-
-fn is_low_masked_of(low_bits: &SymExpr, value: &SymExpr, bits: usize) -> bool {
-    let mask = mask_bits(U256::MAX, bits);
-    if const_masked_source(low_bits) == Some((value, mask)) {
-        return true;
-    }
-    const_masked_source(value).is_some_and(|(base, value_mask)| {
-        let combined = value_mask & mask;
-        if combined.is_zero() {
-            low_bits.as_const().is_some_and(|c| c.is_zero())
-        } else {
-            const_masked_source(low_bits) == Some((base, combined))
+pub(in crate::runtime::expr) fn low_masked_source_any(expr: &SymExpr) -> Option<&SymExpr> {
+    match expr.kind() {
+        // `a & low_mask => a`.
+        SymExprKind::BinOp(SymBinOp::And, left, right)
+            if right.as_const().and_then(mask_low_bits).is_some() =>
+        {
+            Some(left)
         }
-    })
+        _ => None,
+    }
 }
 
 /// Returns `(a, d)` for the rounded product `(a / d) * d` in either operand order.
@@ -669,15 +657,6 @@ fn cancelled_difference_minuend<'a>(left: &'a SymExpr, right: &'a SymExpr) -> Op
     })
 }
 
-/// Returns whether `byte` is the low byte of the masked word that the shifted source names, which
-/// nested mask folding reads from the unmasked word.
-fn is_low_byte_of_masked_source(byte: &SymExpr, source: &(SymExpr, usize)) -> bool {
-    source.1 == 0
-        && const_masked_source(&source.0).is_some_and(|(base, mask)| {
-            mask.byte(0) != 0 && const_masked_source(byte) == Some((base, mask & U256::from(0xff)))
-        })
-}
-
 pub(in crate::runtime) fn word_from_extracted_bytes(
     cx: &mut SymCx,
     bytes: &[SymExpr],
@@ -694,9 +673,6 @@ pub(in crate::runtime) fn word_from_extracted_bytes(
     let source = SymExpr::shifted_word_source(cx, shifted_source.0.clone(), shifted_source.1);
 
     for (idx, byte) in bytes.iter().take(32).enumerate() {
-        if idx == 31 && is_low_byte_of_masked_source(byte, &shifted_source) {
-            continue;
-        }
         if let Some(byte_source) = byte.extracted_shifted_byte_source(idx) {
             if byte_source != shifted_source {
                 return None;
@@ -1184,7 +1160,7 @@ impl SymExpr {
                     SymExprKind::Const(divisor),
                 ) if binop == SymBinOp::UDiv
                     && let Some(shift) = power_of_two_shift(*divisor)
-                    && is_low_masked_of(low_bits, value, shift) =>
+                    && low_masked_source(low_bits, shift) == Some(value) =>
                 {
                     let shift = Self::constant(cx, U256::from(shift));
                     Self::binop(cx, SymBinOp::Shr, value.clone(), shift)
@@ -1514,16 +1490,6 @@ impl SymExpr {
                 return value.clone();
             }
         }
-        for (masked, constant) in [(&left, &right), (&right, &left)] {
-            // `(a & c1) | c2 => a | c2` when `c1 | c2 == MAX`, keeping sign-extension forms
-            // canonical after nested constant masks fold.
-            if let Some(c2) = constant.as_const()
-                && let Some((base, c1)) = const_masked_source(masked)
-                && (c1 | c2) == U256::MAX
-            {
-                return Self::binop(cx, SymBinOp::Or, base.clone(), constant.clone());
-            }
-        }
         Self::commutative_binop(cx, SymBinOp::Or, left, right)
     }
 
@@ -1748,28 +1714,16 @@ impl SymExpr {
                 masked_ors.insert(key, value.clone());
                 value
             }
-            SymExprKind::BinOp(SymBinOp::Shl, inner, shift)
-                if let Some(shift_bits) =
-                    shift.as_const().and_then(|shift| usize::try_from(shift).ok()) =>
+            SymExprKind::BinOp(SymBinOp::Shl, _, shift)
+                if mask_low_bits(mask).is_some_and(|bits| {
+                    shift
+                        .as_const()
+                        .and_then(|shift| usize::try_from(shift).ok())
+                        .is_some_and(|shift| bits <= shift)
+                }) =>
             {
-                if mask_low_bits(mask).is_some_and(|bits| bits <= shift_bits) {
-                    // `(a << n) & low_mask(n) => 0`.
-                    Self::zero(cx)
-                } else if shift_bits < 256 {
-                    let inner_bits = inner.unsigned_bits().min(256 - shift_bits);
-                    let shifted_mask = mask >> shift_bits;
-                    let inner_mask = mask_bits(U256::MAX, inner_bits);
-                    if (shifted_mask & inner_mask).is_zero() {
-                        Self::zero(cx)
-                    } else if (shifted_mask & inner_mask) == inner_mask {
-                        expr
-                    } else {
-                        let mask = Self::constant(cx, mask);
-                        Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::And, expr, mask))
-                    }
-                } else {
-                    Self::zero(cx)
-                }
+                // `(a << n) & low_mask(n) => 0`.
+                Self::zero(cx)
             }
             SymExprKind::BinOp(SymBinOp::Shr, value, shift)
                 if probe_shr
@@ -1794,20 +1748,16 @@ impl SymExpr {
                 Self::binop(cx, SymBinOp::Shr, field, shift)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
-                if let Some(inner) = right.as_const() {
-                    let combined = inner & mask;
-                    if combined.is_zero() {
-                        // `(a & c1) & c2 => 0` for disjoint masks, as when reading one half of a
-                        // packed slot after writing the other.
-                        Self::zero(cx)
-                    } else if combined == inner {
-                        // `(a & c1) & c2 => a & c1` when `c2` keeps every bit of `c1`.
-                        expr
-                    } else {
-                        // `(a & c1) & c2 => a & (c1 & c2)`, collapsing nested masks such as
-                        // `(x & low_mask(224)) & low_mask(32) => x & low_mask(32)`.
-                        Self::and_const_probing(cx, left.clone(), combined, probe_shr, masked_ors)
-                    }
+                let inner = right.as_const();
+                if inner.is_some_and(|inner| (inner & mask).is_zero()) {
+                    // `(a & c1) & c2 => 0` for disjoint masks, as when reading one half of a
+                    // packed slot after writing the other.
+                    Self::zero(cx)
+                } else if inner.is_some_and(|inner| inner & mask == inner) {
+                    // `(a & c1) & c2 => a & c1` when `c2` keeps every bit of `c1`. Any other `c2`
+                    // keeps the nested form: folding it to `a & (c1 & c2)` would hide the
+                    // `a & c1` operand that `low_masked_source_any` matches in `v >= v & low_mask`.
+                    expr
                 } else if left == right {
                     // `(a & a) & mask => a & mask`.
                     Self::and_const_probing(cx, left.clone(), mask, probe_shr, masked_ors)
@@ -1815,11 +1765,6 @@ impl SymExpr {
                     let mask = Self::constant(cx, mask);
                     Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::And, expr, mask))
                 }
-            }
-            _ if expr.unsigned_bits() < 256
-                && (mask & mask_bits(U256::MAX, expr.unsigned_bits())).is_zero() =>
-            {
-                Self::zero(cx)
             }
             _ => {
                 let mask = Self::constant(cx, mask);
@@ -1874,27 +1819,6 @@ impl SymExpr {
             return Self::and_const(cx, shifted, mask_bits(U256::MAX, 256 - shift));
         }
 
-        if let SymExprKind::BinOp(SymBinOp::And, inner_and, mask_expr) = expr.kind()
-            && let Some(mask) = mask_expr.as_const()
-            && let SymExprKind::BinOp(SymBinOp::Shl, inner, left_shift) = inner_and.kind()
-            && let Some(left_shift) = left_shift.as_const().and_then(|v| usize::try_from(v).ok())
-            && left_shift <= shift
-        {
-            // `((a << l) & mask) >> r => (a >> (r - l)) & (mask >> r)` for `l <= r`, which
-            // recovers the original lane slice after `abi.encodePacked` left-alignment.
-            let shifted_mask = mask >> shift;
-            if shifted_mask.is_zero() {
-                return Self::zero(cx);
-            }
-            let shifted = if left_shift == shift {
-                inner.clone()
-            } else {
-                let delta = Self::constant(cx, U256::from(shift - left_shift));
-                Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::Shr, inner.clone(), delta))
-            };
-            return Self::and_const(cx, shifted, shifted_mask);
-        }
-
         if let SymExprKind::BinOp(SymBinOp::Or, left, right) = expr.kind() {
             if let Some(value) = shifted_ors.get(&expr) {
                 return value.clone();
@@ -1925,7 +1849,7 @@ impl SymExpr {
 
     /// Rebuilds a word from an OR of slices that cover it, such as its bytes or a split copy.
     fn rebuild_from_or_terms(cx: &mut SymCx, left: &Self, right: &Self) -> Option<Self> {
-        let mut source: Option<(Self, usize)> = None;
+        let mut source = None;
         let mut covered = U256::ZERO;
         let mut seen_ors = HashSet::<&Self>::default();
         // The order does not matter. A long OR usually has a single term on the right, so
@@ -1942,24 +1866,12 @@ impl SymExpr {
                 continue;
             }
             let (term_source, bits) = term.word_slice()?;
-            match &mut source {
-                Some(current) if *current == term_source => {}
-                Some((current_base, 0))
-                    if term_source.1 == 0
-                        && const_masked_source(current_base).is_some_and(|(base, mask)| {
-                            *base == term_source.0 && (mask & bits) == bits
-                        }) => {}
-                Some(current)
-                    if current.1 == 0
-                        && term_source.1 == 0
-                        && const_masked_source(&term_source.0).is_some_and(|(base, mask)| {
-                            *base == current.0 && (mask & covered) == covered
-                        }) =>
-                {
-                    *current = term_source;
+            if let Some(current) = &source {
+                if *current != term_source {
+                    return None;
                 }
-                Some(_) => return None,
-                None => source = Some(term_source),
+            } else {
+                source = Some(term_source);
             }
             covered |= bits;
         }
@@ -2405,15 +2317,7 @@ impl SymExpr {
                         _ => None,
                     })
                 }
-                SymBinOp::Or => {
-                    let left = left.known_bytes();
-                    let right = right.known_bytes();
-                    std::array::from_fn(|index| match (left[index], right[index]) {
-                        (Some(left), Some(right)) => Some(left | right),
-                        (Some(u8::MAX), _) | (_, Some(u8::MAX)) => Some(u8::MAX),
-                        _ => None,
-                    })
-                }
+                SymBinOp::Or => combine(left.known_bytes(), right, |l, r| l | r),
                 SymBinOp::Xor => combine(left.known_bytes(), right, |l, r| l ^ r),
                 SymBinOp::Shl | SymBinOp::Shr => match right.as_const() {
                     Some(shift) if shift >= U256::from(256) => [Some(0); 32],
@@ -2799,7 +2703,6 @@ impl SymExpr {
             .skip(1)
             .all(|(byte, index)| {
                 byte.extracted_shifted_byte_source(index).as_ref() == Some(&source)
-                    || (index == 31 && is_low_byte_of_masked_source(byte, &source))
             })
             .then(|| {
                 let word = Self::shifted_word_source(cx, source.0, source.1);

@@ -338,7 +338,9 @@ enum IndPhase {
 /// Result of one CHC single-iteration extraction.
 struct ChcLoopStep {
     transitions: Vec<ChcTransition>,
-    exits: Vec<PathState>,
+    /// Post-loop exit states paired with whether the state already halted inside the loop
+    /// (`STOP`/`RETURN` or falling off bytecode end).
+    exits: Vec<(PathState, bool)>,
     in_loop_bad: Vec<ChcBadQuery>,
     /// Whether any non-trap instruction in the loop body may expand `MSIZE` beyond the loop
     /// header's pre-loop memory size.
@@ -559,7 +561,6 @@ impl SymbolicExecutor {
                 &loop_cfg,
                 call_pc,
                 used_paths,
-                revert_observable,
                 pre_loop_msize,
                 &mut mod_set,
             )?;
@@ -1421,7 +1422,6 @@ impl SymbolicExecutor {
         loop_cfg: &LoopCfgInfo,
         call_pc: usize,
         used_paths: usize,
-        revert_observable: bool,
         pre_loop_msize: Option<usize>,
         mod_set: &mut LoopModSet,
     ) -> Result<InductiveRoundResult, SymbolicError> {
@@ -1436,7 +1436,6 @@ impl SymbolicExecutor {
             loop_cfg,
             call_pc,
             used_paths,
-            revert_observable,
             pre_loop_msize,
             mod_set,
         );
@@ -1453,7 +1452,6 @@ impl SymbolicExecutor {
         loop_cfg: &LoopCfgInfo,
         call_pc: usize,
         used_paths: usize,
-        revert_observable: bool,
         pre_loop_msize: Option<usize>,
         mod_set: &mut LoopModSet,
     ) -> Result<InductiveRoundResult, SymbolicError> {
@@ -1556,6 +1554,7 @@ impl SymbolicExecutor {
                 state.depth += 1;
                 let mut forks = VecDeque::new();
                 let outcome = self.step(executor, code, &mut state, &mut forks, used_paths, op)?;
+                self.check_timeout()?;
                 for forked in forks {
                     queue.push_back((forked, phase));
                 }
@@ -1617,16 +1616,17 @@ impl SymbolicExecutor {
                         break;
                     }
                     StepOutcome::Revert => {
-                        if state.call_depth == 0
-                            && self
-                                .loop_body_has_nonfatal_assertion_failure(executor, &mut state)?
-                        {
-                            body_failures.push(state);
-                        } else if matches!(phase, IndPhase::AfterInvariant { .. })
-                            || revert_observable
-                        {
-                            state.pending_loop_outcome = Some(PendingLoopOutcome::Revert);
-                            body_reverts.push(state);
+                        if matches!(phase, IndPhase::AfterInvariant { .. }) {
+                            if state.call_depth == 0
+                                && self.loop_body_has_nonfatal_assertion_failure(
+                                    executor, &mut state,
+                                )?
+                            {
+                                body_failures.push(state);
+                            } else {
+                                state.pending_loop_outcome = Some(PendingLoopOutcome::Revert);
+                                body_reverts.push(state);
+                            }
                         }
                         break;
                     }
@@ -1649,7 +1649,9 @@ impl SymbolicExecutor {
                         break;
                     }
                     StepOutcome::Failure | StepOutcome::ExceptionalHalt => {
-                        body_failures.push(state);
+                        if matches!(phase, IndPhase::AfterInvariant { .. }) {
+                            body_failures.push(state);
+                        }
                         break;
                     }
                 }
@@ -2086,6 +2088,7 @@ impl SymbolicExecutor {
         }
 
         let base_next_symbol = havoc_state.next_symbol;
+        let max_param_symbol_id = self.cx.max_symbol_id();
 
         let saved_deferred = self.deferred_incomplete.take();
         let saved_dropped_paths = self.dropped_paths;
@@ -2107,11 +2110,12 @@ impl SymbolicExecutor {
             }
             let mut bad_queries = step.in_loop_bad;
             let mut post_ok_paths = 0usize;
-            for exit_state in step.exits {
+            for (exit_state, already_halted) in step.exits {
                 let Some((exit_bad, ok_count)) = self.extract_chc_post_loop_bad(
                     executor,
                     code,
                     exit_state,
+                    already_halted,
                     used_paths,
                     step.expands_msize,
                 )?
@@ -2158,6 +2162,7 @@ impl SymbolicExecutor {
 
         let problem = ChcProblem {
             state_vars,
+            max_param_symbol_id,
             init_values,
             init_constraints: header_state.constraints,
             transitions,
@@ -2300,12 +2305,12 @@ impl SymbolicExecutor {
                     if state.next_symbol != base_next_symbol {
                         return Ok(None);
                     }
-                    exits.push(state);
+                    exits.push((state, false));
                     break;
                 }
 
                 let Some(op) = code.opcode(&mut self.cx, state.pc)? else {
-                    exits.push(state);
+                    exits.push((state, true));
                     break;
                 };
 
@@ -2325,6 +2330,7 @@ impl SymbolicExecutor {
                 state.depth += 1;
                 let mut forks = VecDeque::new();
                 let outcome = self.step(executor, code, &mut state, &mut forks, used_paths, op)?;
+                self.check_timeout()?;
                 if !in_trap
                     && !expands_msize
                     && state.memory.size_word(&mut self.cx) != header_msize
@@ -2351,7 +2357,7 @@ impl SymbolicExecutor {
                     }
                     StepOutcome::Skipped => return Ok(None),
                     StepOutcome::Halt => {
-                        exits.push(state);
+                        exits.push((state, true));
                         break;
                     }
                     StepOutcome::Failure | StepOutcome::ExceptionalHalt => {
@@ -2372,10 +2378,29 @@ impl SymbolicExecutor {
         &mut self,
         executor: &ExecutorView<'_>,
         code: &SymCode,
-        exit_state: PathState,
+        mut exit_state: PathState,
+        already_halted: bool,
         used_paths: usize,
         reject_msize: bool,
     ) -> Result<Option<(Vec<ChcBadQuery>, usize)>, SymbolicError> {
+        if already_halted {
+            if !self.deferred_path_is_feasible(&mut exit_state)? {
+                return Ok(Some((Vec::new(), 0)));
+            }
+            if !self.completed_path_is_feasible(executor, &mut exit_state, StepOutcome::Halt)? {
+                return Ok(Some((Vec::new(), 0)));
+            }
+            if self.global_fail_slot_set(executor, &mut exit_state)?
+                || self.legacy_failed(executor, &mut exit_state)?
+            {
+                return Ok(Some((vec![ChcBadQuery { constraints: exit_state.constraints }], 0)));
+            }
+            if !exit_state.settle_expectations() {
+                return Ok(None);
+            }
+            return Ok(Some((Vec::new(), 1)));
+        }
+
         let mut queue = VecDeque::new();
         queue.push_back(exit_state);
         let mut bad_queries = Vec::new();
@@ -2412,6 +2437,7 @@ impl SymbolicExecutor {
                         let mut forks = VecDeque::new();
                         let outcome =
                             self.step(executor, code, &mut state, &mut forks, used_paths, op)?;
+                        self.check_timeout()?;
                         for forked in forks {
                             queue.push_back(forked);
                         }
@@ -2459,7 +2485,8 @@ impl SymbolicExecutor {
     }
 }
 
-/// Returns whether `op` has side effects disallowed inside an automatically CHC-proved pure loop.
+/// Returns whether `op` has side effects or loop-index-dependent reads disallowed inside an
+/// automatically CHC-proved pure loop.
 const fn is_chc_disallowed_loop_op(op: u8) -> bool {
     matches!(
         op,
@@ -2471,8 +2498,15 @@ const fn is_chc_disallowed_loop_op(op: u8) -> bool {
             | opcode::CODECOPY
             | opcode::EXTCODECOPY
             | opcode::RETURNDATACOPY
+            | opcode::SLOAD
             | opcode::SSTORE
+            | opcode::TLOAD
             | opcode::TSTORE
+            | opcode::BLOCKHASH
+            | opcode::BLOBHASH
+            | opcode::BALANCE
+            | opcode::EXTCODESIZE
+            | opcode::EXTCODEHASH
             | opcode::CALL
             | opcode::CALLCODE
             | opcode::DELEGATECALL

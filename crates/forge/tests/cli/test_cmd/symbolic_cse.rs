@@ -616,8 +616,11 @@ contract SymbolicCseAdvancedTest is Test {
 
     let hooked = json_test_result(&output, "check_storage_hook_with_cse(uint256,uint256)");
     assert_eq!(hooked["symbolic"]["status"], "pass", "{hooked}");
-    assert!(
-        hooked["symbolic"]["solver"]["stats"]["summary_hits"].as_u64().unwrap_or(0) >= 1,
+    // Hooked callees fall back to inline execution so storage-hook mutations, reverts, and
+    // mapping provenance chains run faithfully.
+    assert_eq!(
+        hooked["symbolic"]["solver"]["stats"]["summary_hits"].as_u64().unwrap_or(0),
+        0,
         "{hooked}"
     );
 
@@ -1079,4 +1082,215 @@ contract SymbolicCsePrankOriginTest is Test {
         pass["symbolic"]["solver"]["stats"]["summary_hits"].as_u64().unwrap_or(0) >= 2,
         "expected summary cache hits including pranked call: {pass}"
     );
+}
+
+// Summarized `TLOAD` reads must record folded transient-slot accesses and defer missed aliases so
+// a symbolic `tstore(keccak256(x, 0), v)` followed by a summarized folded-constant `tload(...)`
+// never falsely proves safe.
+#[forgetest_init]
+fn symbolic_cse_folded_transient_slot_aliasing(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCseFoldedTransient.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.24;
+
+contract FoldedTransientTarget {
+    // Compile-time folded `keccak256(abi.encode(uint256(5), uint256(0)))` without spelling the
+    // 256-bit hash literal directly in source, matching solc's optimizer folding a mapping slot.
+    uint256 constant KEY = 5;
+    bytes32 constant SPELLED_SLOT = bytes32(
+        uint256(0x2b232c97452f0950c94e2539fdc7e69d * 2 ** 128 + 0x21166113cf7a9bcb99b220a3fe5d720a)
+    );
+    bytes32 constant UNKNOWN_SLOT = bytes32(
+        uint256(0x11112222333344445555666677778888 * 2 ** 128 + 0x9999aaaabbbbccccddddeeeeffff1234)
+    );
+
+    function w(uint256 x, uint256 v) external {
+        assembly {
+            mstore(0, x)
+            mstore(32, 0)
+            tstore(keccak256(0, 64), v)
+        }
+    }
+
+    function rSpelled() external view returns (uint256 v) {
+        bytes32 slot = SPELLED_SLOT;
+        assembly {
+            v := tload(slot)
+        }
+    }
+
+    function rUnknown() external view returns (uint256 v) {
+        bytes32 slot = UNKNOWN_SLOT;
+        assembly {
+            v := tload(slot)
+        }
+    }
+}
+
+contract FoldedTransientDriver {
+    FoldedTransientTarget public immutable warmup;
+    FoldedTransientTarget public immutable target;
+
+    constructor(FoldedTransientTarget _warmup, FoldedTransientTarget _target) {
+        warmup = _warmup;
+        target = _target;
+    }
+
+    function runSpelled(uint256 x, uint256 v) external returns (uint256) {
+        // Warm and build the summary on `warmup` so `target.rSpelled()` hits the cache directly
+        // without ever running inline on `target`, all within one transaction.
+        require(warmup.rSpelled() == 0);
+        require(warmup.rSpelled() == 0);
+        target.w(x, v);
+        return target.rSpelled();
+    }
+
+    function runUnknown(uint256 x, uint256 v) external returns (uint256) {
+        // Warm and build the summary on `warmup` so `target.rUnknown()` hits the cache directly
+        // without ever running inline on `target`, all within one transaction.
+        require(warmup.rUnknown() == 0);
+        require(warmup.rUnknown() == 0);
+        target.w(x, v);
+        return target.rUnknown();
+    }
+}
+
+contract SymbolicCseFoldedTransientTest {
+    FoldedTransientDriver driver;
+
+    function setUp() public {
+        FoldedTransientTarget warmup = new FoldedTransientTarget();
+        FoldedTransientTarget target = new FoldedTransientTarget();
+        driver = new FoldedTransientDriver(warmup, target);
+    }
+
+    function check_folded_transient_spelled_key(uint256 x, uint256 v) external {
+        assert(driver.runSpelled(x, v) == 0);
+    }
+
+    function check_folded_transient_unknown_key(uint256 x, uint256 v) external {
+        assert(driver.runUnknown(x, v) == 0);
+    }
+}
+"#,
+    );
+
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-unbounded",
+            "--symbolic-cse",
+            "--json",
+            "--match-contract",
+            "SymbolicCseFoldedTransientTest$",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+
+    let spelled = json_test_result(&out, "check_folded_transient_spelled_key(uint256,uint256)");
+    assert_eq!(spelled["symbolic"]["status"], "fail_counterexample", "{spelled}");
+    assert_eq!(spelled["symbolic"]["replay"]["status"], "confirmed", "{spelled}");
+    assert!(
+        spelled["symbolic"]["solver"]["stats"]["summary_hits"].as_u64().unwrap_or(0) >= 2,
+        "expected summary cache hit on target.rSpelled(): {spelled}"
+    );
+
+    let unknown = json_test_result(&out, "check_folded_transient_unknown_key(uint256,uint256)");
+    assert_eq!(unknown["symbolic"]["status"], "incomplete", "{unknown}");
+    assert_eq!(
+        unknown["symbolic"]["incomplete"]["reason"],
+        "unsupported symbolic execution feature: folded mapping slot with an unknown key",
+        "{unknown}"
+    );
+    assert!(
+        unknown["symbolic"]["solver"]["stats"]["summary_hits"].as_u64().unwrap_or(0) >= 2,
+        "expected summary cache hit on target.rUnknown(): {unknown}"
+    );
+}
+
+// Summarized callees must fall back to inline execution when a storage hook is registered on the
+// target, so a reverting `registerSstoreHook` callback rolls back the call instead of falsely
+// committing the write or passing.
+#[forgetest_init]
+fn symbolic_cse_reverting_storage_hook_falls_back_soundly(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCseStorageHook.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+interface StorageHookVm {
+    function registerSstoreHook(address target, bytes4 callback) external;
+}
+
+contract HookedCounter {
+    uint256 public value;
+
+    function set(uint256 v) external returns (uint256) {
+        value = v;
+        return value;
+    }
+}
+
+contract RevertingStoreHook {
+    StorageHookVm constant hookVm =
+        StorageHookVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function install(address target) external {
+        hookVm.registerSstoreHook(target, RevertingStoreHook.onStore.selector);
+    }
+
+    function onStore(address, bytes32, bytes32, bytes32 newValue) external pure {
+        require(uint256(newValue) != 42, "forbidden value");
+    }
+}
+
+contract SymbolicCseStorageHookTest {
+    HookedCounter counter;
+    RevertingStoreHook hook;
+
+    function setUp() public {
+        counter = new HookedCounter();
+        hook = new RevertingStoreHook();
+    }
+
+    function check_reverting_hook_after_summary_warmup(uint256 a, uint256 b) external {
+        // Warm up the summary cache on two unhooked calls.
+        counter.set(a);
+        counter.set(a);
+
+        // Install the reverting storage hook; the next call must fall back to inline execution
+        // and revert when `b == 42`, rather than falsely returning success.
+        hook.install(address(counter));
+        (bool ok,) = address(counter).call(abi.encodeCall(HookedCounter.set, (b)));
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-unbounded",
+            "--symbolic-cse",
+            "--json",
+            "--match-contract",
+            "SymbolicCseStorageHookTest$",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let res = json_test_result(&out, "check_reverting_hook_after_summary_warmup(uint256,uint256)");
+    assert_eq!(res["symbolic"]["status"], "fail_counterexample", "{res}");
+    assert_eq!(res["symbolic"]["replay"]["status"], "confirmed", "{res}");
 }

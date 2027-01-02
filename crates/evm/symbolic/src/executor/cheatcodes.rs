@@ -31,10 +31,13 @@ impl SymbolicExecutor {
         selector: [u8; 4],
         args_offset: Option<usize>,
     ) -> Result<CheatcodeOutcome, SymbolicError> {
-        // In inductive pre-state/intermediate assumption mode, an uncaught assertion at the
-        // predicate root constrains the assumed state directly instead of forking a failing
-        // counterexample branch whose revert message payload is discarded.
-        if state.invariant_assume && state.call_depth == 0 && state.expected_revert.is_none() {
+        // In inductive pre-state/intermediate assumption mode, an uncaught assertion constrains
+        // the assumed state directly instead of forking a failing counterexample branch whose
+        // revert message payload is discarded.
+        if state.invariant_assume
+            && state.expected_revert.is_none()
+            && (state.call_depth == 0 || !executor.assertions_revert)
+        {
             return Ok(match pass.as_const() {
                 Some(true) => CheatcodeOutcome::Continue(Vec::new()),
                 Some(false) => {
@@ -110,8 +113,9 @@ impl SymbolicExecutor {
             let message = match message {
                 Some(message) => message,
                 None => {
-                    // Nothing is missing if the path turns out to be infeasible.
-                    if self.base_reads_agree(executor, state)? {
+                    // Nothing is missing if the path turns out to be infeasible, or when assuming
+                    // an invariant where failing branches are discarded.
+                    if !state.invariant_assume && self.base_reads_agree(executor, state)? {
                         self.defer_incomplete("symbolic assertion revert payload");
                     }
                     ASSERTION_FAILED_PREFIX.to_owned()
@@ -138,6 +142,25 @@ impl SymbolicExecutor {
         let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
         let failed = failed.nonzero_bool(&mut self.cx);
         let (constraints, sat) = self.constraints_with_condition(state, failed)?;
+        if sat {
+            state.constraints = constraints;
+        }
+        Ok(sat)
+    }
+
+    /// Constrains the path to a clear global fail slot (`GLOBAL_FAIL_SLOT == 0`) during inductive
+    /// invariant assumption mode, returning whether such a passing slice is feasible.
+    pub(super) fn assume_global_fail_slot_clear(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+    ) -> Result<bool, SymbolicError> {
+        if state.state_snapshot_failure {
+            return Ok(false);
+        }
+        let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
+        let clear = failed.nonzero_bool(&mut self.cx).not(&mut self.cx);
+        let (constraints, sat) = self.constraints_with_condition(state, clear)?;
         if sat {
             state.constraints = constraints;
         }

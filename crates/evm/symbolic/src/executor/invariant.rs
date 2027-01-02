@@ -423,6 +423,9 @@ impl SymbolicExecutor {
             base_frontier = next_frontier;
         }
 
+        if let Some(counterexample) = self.unwritten_storage_sequence.take() {
+            return Ok(counterexample);
+        }
         if let Some((kind, reason)) = self.deferred_incomplete() {
             return Ok(SymbolicInvariantRunResult::Incomplete {
                 kind,
@@ -453,11 +456,18 @@ impl SymbolicExecutor {
             &input.targets,
         )?;
 
+        let phase1_cut_loops_len = self.cut_loops.len();
+        let phase1_dropped_paths = self.dropped_paths;
+        let phase1_completed_paths = *completed_paths;
+
         let max_refinement_rounds = (preserved_fields.values().map(Vec::len).sum::<usize>() + 1)
             .max(MAX_INDUCTIVE_PRESERVED_REFINEMENT_ROUNDS);
         for _refinement_round in 0..max_refinement_rounds {
             self.check_timeout()?;
             self.deferred_incomplete = None;
+            self.cut_loops.truncate(phase1_cut_loops_len);
+            self.dropped_paths = phase1_dropped_paths;
+            *completed_paths = phase1_completed_paths;
             reaches_new_target = false;
 
             let mut pre_state = PathState::empty(
@@ -763,6 +773,10 @@ impl SymbolicExecutor {
                 });
             }
 
+            self.check_timeout()?;
+            if let Some(counterexample) = self.unwritten_storage_sequence.take() {
+                return Ok(counterexample);
+            }
             return Ok(SymbolicInvariantRunResult::Safe(self.stats_with_paths(*completed_paths)));
         }
 
@@ -1168,7 +1182,20 @@ impl SymbolicExecutor {
             Err(err) => return Err(err),
         };
         let (MaterializedSequence { steps: sequence, storage, inductive_prestate }, model) =
-            self.materialize_sequence(steps, state, model, true, inductive_step)?;
+            match self.materialize_sequence(steps, state, model, true, inductive_step) {
+                Ok(materialized) => materialized,
+                // Other sequences may still fail with a model that fits within the replay byte
+                // budget and valid UTF-8 constraints.
+                Err(SymbolicError::ReplayLengthLimit(reason)) => {
+                    self.defer_incomplete(reason);
+                    return Ok(None);
+                }
+                Err(SymbolicError::InvalidUtf8StringModel) => {
+                    self.defer_incomplete("symbolic string counterexample is not valid UTF-8");
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
         let needs_unwritten_storage =
             !inductive_step && self.model_needs_unwritten_storage(state, &model);
         let counterexample = SymbolicInvariantRunResult::Counterexample {
@@ -1202,46 +1229,33 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported("symbolic invariant replay of svm values"));
         }
         let step_calldatas = steps.iter().map(|step| &step.calldata).collect::<Vec<_>>();
-        let encode_steps = |this: &mut Self, model: SymbolicModel| {
-            let model = this.refine_unbounded_string_utf8_model(state, &step_calldatas, model)?;
-            let sequence = steps
-                .iter()
-                .map(|step| {
-                    let args = step.calldata.model_to_args(&mut this.cx, &model)?;
-                    let calldata = Bytes::from(step.function.abi_encode_input(&args)?);
-                    Ok(SymbolicInvariantStep {
-                        sender: step.sender,
-                        address: step.address,
-                        contract_name: step.contract_name.clone(),
-                        function_name: step.function.name.clone(),
-                        signature: step.function.signature(),
-                        args,
-                        calldata,
+        let (model, sequence) = self.materialize_with_replay_retry(
+            state,
+            &step_calldatas,
+            model,
+            counterexample,
+            |this, model| {
+                let model =
+                    this.refine_unbounded_string_utf8_model(state, &step_calldatas, model)?;
+                let sequence = steps
+                    .iter()
+                    .map(|step| {
+                        let args = step.calldata.model_to_args(&mut this.cx, &model)?;
+                        let calldata = Bytes::from(step.function.abi_encode_input(&args)?);
+                        Ok(SymbolicInvariantStep {
+                            sender: step.sender,
+                            address: step.address,
+                            contract_name: step.contract_name.clone(),
+                            function_name: step.function.name.clone(),
+                            signature: step.function.signature(),
+                            args,
+                            calldata,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, SymbolicError>>()?;
-            Ok((model, sequence))
-        };
-        let (model, sequence) = match encode_steps(self, model) {
-            Ok(encoded) => encoded,
-            Err(err @ SymbolicError::ReplayLengthLimit(_)) => {
-                let mut replay_bounds = Vec::new();
-                for step in steps {
-                    replay_bounds
-                        .extend(step.calldata.replay_length_limit_constraints(&mut self.cx));
-                }
-                if replay_bounds.is_empty() {
-                    return Err(err);
-                }
-                let mut bounded_state = state.clone();
-                bounded_state.constraints.extend(replay_bounds);
-                let Ok(bounded_model) = self.witness_model(&bounded_state, counterexample) else {
-                    return Err(err);
-                };
-                encode_steps(self, bounded_model)?
-            }
-            Err(err) => return Err(err),
-        };
+                    .collect::<Result<Vec<_>, SymbolicError>>()?;
+                Ok((model, sequence))
+            },
+        )?;
         let storage = state.world.replay_storage_assignments(&self.cx, &model, false)?;
         let inductive_prestate = if inductive_step {
             state

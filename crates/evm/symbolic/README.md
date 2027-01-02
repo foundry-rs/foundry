@@ -129,8 +129,8 @@ empty-account fallbacks. Pass `--symbolic-unbounded` (or set
   report `Incomplete` instead of assuming unloaded on-chain state is empty.
 
 Counterexamples found on explored paths still replay concretely and fail
-normally. In JSON output, `symbolic.unbounded`, `symbolic.bounds.unbounded`,
-and `symbolic.solver.stats.unbounded` are `true`, and `symbolic.assumptions`
+normally. In JSON output, `symbolic.unbounded` and `symbolic.bounds.unbounded`
+are `true`, and `symbolic.assumptions`
 lists only the active semantic assumptions (Keccak/hash collision and preimage
 resistance, `< 2^64` storage-offset non-aliasing, unmodeled gas, the
 `fixed_block_env` assumption when `--symbolic-inductive-k` is at least `2`, the

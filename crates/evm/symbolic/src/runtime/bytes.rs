@@ -1305,22 +1305,7 @@ fn word_array_elem(
 
 /// Returns whether `expr` is provably a multiple of 32 (low 5 bits are always zero).
 pub(crate) fn expr_is_multiple_of_32(expr: &SymExpr) -> bool {
-    match expr.kind() {
-        SymExprKind::Const(value) => (*value & U256::from(31)).is_zero(),
-        SymExprKind::BinOp(SymBinOp::Shl, _, shift) => {
-            shift.as_const().and_then(|s| usize::try_from(s).ok()).is_some_and(|s| s >= 5)
-        }
-        SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
-            expr_is_multiple_of_32(left) || expr_is_multiple_of_32(right)
-        }
-        SymExprKind::BinOp(SymBinOp::Add | SymBinOp::Sub, left, right) => {
-            expr_is_multiple_of_32(left) && expr_is_multiple_of_32(right)
-        }
-        SymExprKind::BinOp(SymBinOp::And, left, right) => {
-            expr_is_multiple_of_32(left) || expr_is_multiple_of_32(right)
-        }
-        _ => false,
-    }
+    expr.known_trailing_zeros() >= 5
 }
 
 /// Returns whether `byte_len` represents `elem_len * 32` (`elem_len << 5` or `elem_len * 32`).

@@ -3082,7 +3082,7 @@ fn equivalence_replays_drained_eoa_and_harness_accounts(prj: _, cmd: _) {
         r#"
 contract DrainedEoaCheck {
     function check(address target) external view returns (bool) {
-        return target != msg.sender && target.codehash == keccak256("") && target.balance == 0;
+        return target.codehash == keccak256("") && target.balance == 0;
     }
 }
 

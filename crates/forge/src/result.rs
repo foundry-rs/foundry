@@ -2588,7 +2588,6 @@ mod tests {
         let stats = serde_json::to_value(SymbolicStats {
             int_encoding_races: 1,
             int_encoding_unsat: 1,
-            unbounded: true,
             summaries_built: 1,
             summary_hits: 1,
             ..Default::default()
@@ -2615,7 +2614,6 @@ mod tests {
         let bounded_obj = bounded_pass.as_object().unwrap();
         assert!(!bounded_obj.contains_key("unbounded"));
         assert!(!bounded_obj["bounds"].as_object().unwrap().contains_key("unbounded"));
-        assert!(!bounded_obj["solver"]["stats"].as_object().unwrap().contains_key("unbounded"));
         for assumption in bounded_obj["assumptions"].as_array().unwrap() {
             assert!(!assumption.as_object().unwrap().contains_key("category"));
         }
@@ -2629,7 +2627,6 @@ mod tests {
         let roundtrip_bounded: SymbolicResult = serde_json::from_value(bounded_pass).unwrap();
         assert!(!roundtrip_bounded.unbounded);
         assert!(!roundtrip_bounded.bounds.unbounded);
-        assert!(!roundtrip_bounded.solver.stats.unbounded);
 
         // The call schema must list exactly the serialized `SymbolicCounterexampleCall` fields.
         let call = serde_json::to_value(SymbolicCounterexampleCall {

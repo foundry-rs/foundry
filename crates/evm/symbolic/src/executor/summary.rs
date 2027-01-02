@@ -69,14 +69,6 @@ impl SummaryPreRead {
     }
 }
 
-/// One ordered storage operation recorded on a summary branch for `vm.record()`
-/// and storage hook callbacks.
-#[derive(Clone, Debug)]
-pub(super) enum SummaryStorageOp {
-    Load { account: SummaryAccount, key: SymExpr, value: SymExpr },
-    Store { account: SummaryAccount, key: SymExpr, value: SymExpr },
-}
-
 /// One log emitted on a summary branch.
 #[derive(Clone, Debug)]
 pub(super) struct SummaryLog {
@@ -174,8 +166,6 @@ pub(super) struct SummaryBranch {
     pub(super) storage_writes: Vec<(SummaryAccount, SymExpr, SymExpr)>,
     /// Ordered transient storage writes committed when `status == CallStatus::Success`.
     pub(super) transient_writes: Vec<(SummaryAccount, SymExpr, SymExpr)>,
-    /// Ordered `SLOAD` and `SSTORE` operations for `vm.record()` and storage hooks.
-    pub(super) storage_ops: Vec<SummaryStorageOp>,
     /// Logs emitted on this branch.
     pub(super) logs: Vec<SummaryLog>,
     /// Whether `ORIGIN` was read along this branch.
@@ -189,6 +179,8 @@ pub(super) struct FunctionSummary {
     pub(super) branches: Vec<SummaryBranch>,
     pub(super) reads_selfbalance: bool,
     pub(super) emits_logs: bool,
+    /// Maximum nested call depth pushed below this callee's own frame across all summary branches.
+    pub(super) max_rel_call_depth: usize,
     /// Concrete external contracts summarized bottom-up inside this summary, with the code hash
     /// observed when building the summary.
     pub(super) dependencies: Vec<(Address, B256)>,
@@ -210,6 +202,8 @@ pub(crate) struct SummaryExtractionCtx {
     pub(crate) loop_truncated: bool,
     /// Reason extraction was aborted when an unsummarizable operation ran.
     pub(crate) aborted_reason: Option<&'static str>,
+    /// Maximum nested call depth pushed below the summarized callee's own frame.
+    pub(crate) max_rel_call_depth: usize,
     /// External concrete contracts summarized bottom-up during extraction, with their code hashes.
     pub(crate) summarized_dependencies: HashMap<Address, B256>,
 }
@@ -581,7 +575,7 @@ impl SymbolicExecutor {
         &mut self,
         executor: &ExecutorView<'_>,
         caller_state: &PathState,
-        child: &PathState,
+        child: &mut PathState,
         child_code: &SymCode,
         call_input: &SymBytes,
         in_size: &BoundedCopySize,
@@ -623,12 +617,16 @@ impl SymbolicExecutor {
             return Ok(None);
         }
 
-        // Record bottom-up dependency when applying a nested summary inside another summary.
+        // Record bottom-up dependency and relative call depth when applying a nested summary
+        // inside another summary.
         if let Some(ctx) = &mut self.summary_extraction {
             ctx.summarized_dependencies.insert(code_address, code_hash);
             for &(dep_addr, dep_hash) in &summary.dependencies {
                 ctx.summarized_dependencies.insert(dep_addr, dep_hash);
             }
+            let nested_depth =
+                child.call_depth.saturating_sub(1).saturating_add(summary.max_rel_call_depth);
+            ctx.max_rel_call_depth = ctx.max_rel_call_depth.max(nested_depth);
         }
 
         let outcomes = self.instantiate_summary(
@@ -654,6 +652,17 @@ impl SymbolicExecutor {
         kind: CallKind,
         code_address: Address,
     ) -> Result<bool, SymbolicError> {
+        // Ensure nested calls inside `summary` cannot cross the EVM call-stack depth limit.
+        if (child.call_depth - child.call_depth_base).saturating_add(summary.max_rel_call_depth)
+            > CALL_DEPTH_LIMIT as usize
+        {
+            return Ok(false);
+        }
+        // Fall back to inline execution when `vm.record()` / `vm.accesses()` is active so
+        // static-call and reverted subcall storage accesses are recorded faithfully.
+        if child.access_record.is_some() {
+            return Ok(false);
+        }
         // Inside an outer summary extraction, a callee reading `SELFBALANCE` is only composable
         // when it shares the outer summary's own balance (`DELEGATECALL`/`CALLCODE`).
         if self.summary_extraction.is_some()
@@ -700,6 +709,27 @@ impl SymbolicExecutor {
         if !summary.dependencies.is_empty() && child.pranks.has_active_pranks() {
             return Ok(false);
         }
+        // Fall back if any concrete dependency or touched storage account could alias a symbolic
+        // created contract or late-aliased address, which requires explicit case splitting.
+        for dep_addr in summary
+            .dependencies
+            .iter()
+            .map(|&(addr, _)| addr)
+            .chain(summary.concrete_storage_accounts.iter().copied())
+        {
+            let dep_word = SymExpr::constant(&mut self.cx, address_word(dep_addr));
+            if child
+                .late_state_condition(
+                    &mut self.cx,
+                    executor,
+                    &dep_word,
+                    &[AccountPart::Code, AccountPart::Storage],
+                )
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
         // Verify every bottom-up dependency still has the same runtime bytecode (e.g. not etched).
         for &(dep_addr, expected_hash) in &summary.dependencies {
             let mut world = child.world.clone();
@@ -711,25 +741,30 @@ impl SymbolicExecutor {
                 return Ok(false);
             }
         }
-        // Fall back for mapping storage hooks (which need exact 64-byte Keccak provenance chains)
-        // and self-hooking storage callbacks (which may mutate the hooked account mid-call).
+        // Fall back to inline execution whenever any storage hook is registered on the callee, a
+        // concrete dependency, or any account when the callee is a symbolic placeholder address,
+        // so hook mutations, reverts, and mapping provenance chains execute faithfully.
         if !child.storage_hook_active && child.summary_trace.is_none() {
-            let touched_accounts = std::iter::once(child.storage_address)
-                .chain(summary.concrete_storage_accounts.iter().copied());
-            for account in touched_accounts {
-                if child.mapping_storage_store_hooks.keys().any(|(hooked, _)| *hooked == account) {
+            let has_any_hook = !child.storage_load_hooks.is_empty()
+                || !child.storage_store_hooks.is_empty()
+                || !child.mapping_storage_store_hooks.is_empty();
+            if has_any_hook {
+                if child.world.placeholder_word(child.storage_address).is_some() {
                     return Ok(false);
                 }
-                if child
-                    .storage_load_hooks
-                    .get(&account)
-                    .is_some_and(|hook| hook.callback_target == account)
-                    || child
-                        .storage_store_hooks
-                        .get(&account)
-                        .is_some_and(|hook| hook.callback_target == account)
-                {
-                    return Ok(false);
+                let touched_accounts = std::iter::once(child.storage_address)
+                    .chain(summary.dependencies.iter().map(|&(dep, _)| dep))
+                    .chain(summary.concrete_storage_accounts.iter().copied());
+                for account in touched_accounts {
+                    if child.storage_load_hooks.contains_key(&account)
+                        || child.storage_store_hooks.contains_key(&account)
+                        || child
+                            .mapping_storage_store_hooks
+                            .keys()
+                            .any(|(hooked, _)| *hooked == account)
+                    {
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -893,6 +928,7 @@ impl SymbolicExecutor {
         let saved_nested_mode = self.nested_deferred_mode;
         let saved_retry_safe = self.stateless_retry_safe;
         let saved_extraction = self.summary_extraction.take();
+        let saved_folded_slots = self.folded_slots.clone();
         let saved_ite_split = self.cx.suspend_recording_concrete_ite_split();
 
         let extraction_deadline =
@@ -911,6 +947,7 @@ impl SymbolicExecutor {
             reads_selfbalance: false,
             loop_truncated: false,
             aborted_reason: None,
+            max_rel_call_depth: 0,
             summarized_dependencies: HashMap::default(),
         });
 
@@ -936,6 +973,7 @@ impl SymbolicExecutor {
 
         // Restore outer executor state unconditionally.
         self.summary_extraction = saved_extraction;
+        self.folded_slots = saved_folded_slots;
         self.deferred_incomplete = saved_deferred;
         self.dropped_paths = saved_dropped_paths;
         self.cut_loops.truncate(saved_cut_loops_len);
@@ -1058,29 +1096,6 @@ impl SymbolicExecutor {
                 }
             }
 
-            let storage_ops = trace
-                .storage_ops
-                .into_iter()
-                .map(|op| match op {
-                    SummaryRawStorageOp::Load { account, key, value } => {
-                        let summary_account =
-                            SummaryAccount::from_extraction_account(account, self_account);
-                        if let SummaryAccount::Concrete(addr) = summary_account {
-                            concrete_accounts.insert(addr);
-                        }
-                        SummaryStorageOp::Load { account: summary_account, key, value }
-                    }
-                    SummaryRawStorageOp::Store { account, key, value } => {
-                        let summary_account =
-                            SummaryAccount::from_extraction_account(account, self_account);
-                        if let SummaryAccount::Concrete(addr) = summary_account {
-                            concrete_accounts.insert(addr);
-                        }
-                        SummaryStorageOp::Store { account: summary_account, key, value }
-                    }
-                })
-                .collect::<Vec<_>>();
-
             let logs = if outcome.status == CallStatus::Success {
                 trace
                     .logs
@@ -1102,7 +1117,6 @@ impl SymbolicExecutor {
                 pre_reads,
                 storage_writes,
                 transient_writes,
-                storage_ops,
                 logs,
                 reads_origin: outcome.state.reads_origin,
             };
@@ -1126,6 +1140,7 @@ impl SymbolicExecutor {
             branches,
             reads_selfbalance: extraction_ctx.reads_selfbalance,
             emits_logs,
+            max_rel_call_depth: extraction_ctx.max_rel_call_depth,
             dependencies,
             concrete_storage_accounts,
         }))
@@ -1136,7 +1151,7 @@ impl SymbolicExecutor {
     fn instantiate_summary(
         &mut self,
         executor: &ExecutorView<'_>,
-        child: &PathState,
+        child: &mut PathState,
         code: &SymCode,
         summary: &FunctionSummary,
         call_input: &SymBytes,
@@ -1165,8 +1180,7 @@ impl SymbolicExecutor {
                 ctx.reads_selfbalance = true;
                 Some(SymExpr::get_var(&mut self.cx, ctx.selfbalance_symbol))
             } else {
-                let mut probe = child.clone();
-                Some(probe.balance(&mut self.cx, executor, child.address)?)
+                Some(child.balance(&mut self.cx, executor, child.address)?)
             }
         } else {
             None
@@ -1224,6 +1238,22 @@ impl SymbolicExecutor {
                     SummaryPreRead::Storage { symbol, account, key } => {
                         let actual_account = account.resolve_storage(branch_child.storage_address);
                         let actual_key = subst.subst_expr(&mut self.cx, key);
+                        let ext_code = match account {
+                            SummaryAccount::Callee => None,
+                            SummaryAccount::Concrete(_) => Some(branch_child.world.extcode(
+                                &mut self.cx,
+                                executor,
+                                actual_account,
+                            )?),
+                        };
+                        let actual_code = ext_code.as_ref().unwrap_or(code);
+                        self.resolve_folded_slot(
+                            executor,
+                            &branch_child,
+                            actual_code,
+                            Some(actual_account),
+                            &actual_key,
+                        );
                         let actual_val = if branch_child.summary_trace.is_some() {
                             let (val, used_sym) = branch_child.world.summary_sload(
                                 &mut self.cx,
@@ -1237,13 +1267,6 @@ impl SymbolicExecutor {
                             }
                             val
                         } else {
-                            self.resolve_folded_slot(
-                                executor,
-                                &branch_child,
-                                code,
-                                Some(actual_account),
-                                &actual_key,
-                            );
                             let concrete_key =
                                 branch_child.constrained_word(&mut self.cx, &actual_key);
                             let val = branch_child.world.sload(
@@ -1261,6 +1284,24 @@ impl SymbolicExecutor {
                     SummaryPreRead::Transient { symbol, account, key } => {
                         let actual_account = account.resolve_storage(branch_child.storage_address);
                         let actual_key = subst.subst_expr(&mut self.cx, key);
+                        let ext_code = match account {
+                            SummaryAccount::Callee => None,
+                            SummaryAccount::Concrete(_) => Some(branch_child.world.extcode(
+                                &mut self.cx,
+                                executor,
+                                actual_account,
+                            )?),
+                        };
+                        let actual_code = ext_code.as_ref().unwrap_or(code);
+                        let storage = AccountStorage::Transient(actual_account);
+                        self.record_folded_access(
+                            executor,
+                            &branch_child,
+                            actual_code,
+                            Some(storage),
+                            &actual_key,
+                        );
+                        self.defer_missed_alias();
                         let actual_val = if branch_child.summary_trace.is_some() {
                             let outer_transient = self
                                 .summary_extraction
@@ -1323,58 +1364,20 @@ impl SymbolicExecutor {
                 subst.subst_return_data(&mut self.cx, &branch.return_data);
             branch_child.frame.return_data = substituted_return_data;
 
-            // Record storage accesses for `vm.record()` / `vm.accesses()`.
-            if branch_child.access_record.is_some() {
-                for op in &branch.storage_ops {
-                    match op {
-                        SummaryStorageOp::Load { account, key, .. } => {
-                            let actual_account =
-                                account.resolve_storage(branch_child.storage_address);
-                            let actual_key = subst.subst_expr(&mut self.cx, key);
-                            branch_child.record_sload(actual_account, actual_key);
-                        }
-                        SummaryStorageOp::Store { account, key, .. } => {
-                            let actual_account =
-                                account.resolve_storage(branch_child.storage_address);
-                            let actual_key = subst.subst_expr(&mut self.cx, key);
-                            branch_child.record_sstore(actual_account, actual_key);
-                        }
-                    }
-                }
-            }
-
-            let has_hooks = !branch_child.storage_hook_active
-                && branch_child.summary_trace.is_none()
-                && branch.storage_ops.iter().any(|op| match op {
-                    SummaryStorageOp::Load { account, .. } => branch_child
-                        .storage_load_hooks
-                        .contains_key(&account.resolve_storage(branch_child.storage_address)),
-                    SummaryStorageOp::Store { account, .. } => branch_child
-                        .storage_store_hooks
-                        .contains_key(&account.resolve_storage(branch_child.storage_address)),
-                });
-
-            let branch_outcomes = if has_hooks {
-                self.apply_summary_branch_with_hooks(
+            if branch.status == CallStatus::Success {
+                self.apply_summary_success_effects(
                     executor,
-                    branch_child,
+                    &mut branch_child,
+                    code,
                     branch,
                     &mut subst,
-                    used_paths.saturating_add(outcomes.len()),
-                )?
-            } else {
-                if branch.status == CallStatus::Success {
-                    self.apply_summary_success_effects(&mut branch_child, branch, &mut subst);
-                }
-                vec![CallOutcome { status: branch.status, state: branch_child }]
-            };
-
-            for outcome in branch_outcomes {
-                if used_paths.saturating_add(outcomes.len()) >= path_limit {
-                    return Err(SymbolicError::PathLimit(path_limit));
-                }
-                outcomes.push(outcome);
+                )?;
             }
+
+            if used_paths.saturating_add(outcomes.len()) >= path_limit {
+                return Err(SymbolicError::PathLimit(path_limit));
+            }
+            outcomes.push(CallOutcome { status: branch.status, state: branch_child });
         }
 
         Ok(outcomes)
@@ -1413,43 +1416,50 @@ impl SymbolicExecutor {
         true
     }
 
-    /// Applies a successful summary branch's storage writes, transient writes, storage ops trace,
-    /// and logs when no storage hooks are registered on touched accounts.
+    /// Applies a successful summary branch's storage writes, transient writes, and logs.
     fn apply_summary_success_effects(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
+        code: &SymCode,
         branch: &SummaryBranch,
         subst: &mut SummarySubstitutor,
-    ) {
+    ) -> Result<(), SymbolicError> {
         for (account, key, value) in &branch.storage_writes {
             let actual_account = account.resolve_storage(state.storage_address);
             let actual_key = subst.subst_expr(&mut self.cx, key);
             let actual_value = subst.subst_expr(&mut self.cx, value);
+            let ext_code = match account {
+                SummaryAccount::Callee => None,
+                SummaryAccount::Concrete(_) => {
+                    Some(state.world.extcode(&mut self.cx, executor, actual_account)?)
+                }
+            };
+            let actual_code = ext_code.as_ref().unwrap_or(code);
+            self.resolve_folded_slot(
+                executor,
+                state,
+                actual_code,
+                Some(actual_account),
+                &actual_key,
+            );
             state.world.sstore(actual_account, actual_key, actual_value);
         }
         for (account, key, value) in &branch.transient_writes {
             let actual_account = account.resolve_storage(state.storage_address);
             let actual_key = subst.subst_expr(&mut self.cx, key);
             let actual_value = subst.subst_expr(&mut self.cx, value);
+            let ext_code = match account {
+                SummaryAccount::Callee => None,
+                SummaryAccount::Concrete(_) => {
+                    Some(state.world.extcode(&mut self.cx, executor, actual_account)?)
+                }
+            };
+            let actual_code = ext_code.as_ref().unwrap_or(code);
+            let storage = AccountStorage::Transient(actual_account);
+            self.record_folded_access(executor, state, actual_code, Some(storage), &actual_key);
+            self.defer_missed_alias();
             state.world.tstore(actual_account, actual_key, actual_value);
-        }
-        let storage_address = state.storage_address;
-        if let Some(trace) = &mut state.summary_trace {
-            for op in &branch.storage_ops {
-                let raw = match op {
-                    SummaryStorageOp::Load { account, key, value } => SummaryRawStorageOp::Load {
-                        account: account.resolve_storage(storage_address),
-                        key: subst.subst_expr(&mut self.cx, key),
-                        value: subst.subst_expr(&mut self.cx, value),
-                    },
-                    SummaryStorageOp::Store { account, key, value } => SummaryRawStorageOp::Store {
-                        account: account.resolve_storage(storage_address),
-                        key: subst.subst_expr(&mut self.cx, key),
-                        value: subst.subst_expr(&mut self.cx, value),
-                    },
-                };
-                trace.storage_ops.push(raw);
-            }
         }
         for log in &branch.logs {
             let emitter = subst.subst_expr(&mut self.cx, &log.emitter);
@@ -1463,160 +1473,7 @@ impl SymbolicExecutor {
                 state.record_log(sym_log);
             }
         }
-    }
-
-    /// Replays a summary branch's storage operations in order while firing registered storage load
-    /// and store hooks, rolling back to a revert outcome if any hook reverts.
-    fn apply_summary_branch_with_hooks(
-        &mut self,
-        executor: &ExecutorView<'_>,
-        branch_child: PathState,
-        branch: &SummaryBranch,
-        subst: &mut SummarySubstitutor,
-        used_paths: usize,
-    ) -> Result<Vec<CallOutcome>, SymbolicError> {
-        let mut active = VecDeque::from([branch_child]);
-        let mut reverted = Vec::new();
-
-        for op in &branch.storage_ops {
-            let mut next_active = VecDeque::new();
-            while let Some(mut state) = active.pop_front() {
-                match op {
-                    SummaryStorageOp::Load { account, key, value } => {
-                        let actual_account = account.resolve_storage(state.storage_address);
-                        if let Some(hook) = state.storage_load_hooks.get(&actual_account).copied() {
-                            let actual_key = subst.subst_expr(&mut self.cx, key);
-                            let actual_value = subst.subst_expr(&mut self.cx, value);
-                            let account_word =
-                                SymExpr::constant(&mut self.cx, address_word(actual_account));
-                            let calldata = self.storage_hook_calldata(
-                                hook.callback_selector,
-                                [account_word, actual_key, actual_value],
-                            );
-                            let mut hook_siblings = VecDeque::new();
-                            let outcome = self.invoke_storage_hook(
-                                executor,
-                                &mut state,
-                                &mut hook_siblings,
-                                used_paths.saturating_add(reverted.len() + next_active.len()),
-                                hook,
-                                calldata,
-                            )?;
-                            self.collect_hook_step_outcomes(
-                                outcome,
-                                state,
-                                hook_siblings,
-                                &mut next_active,
-                                &mut reverted,
-                            );
-                        } else {
-                            next_active.push_back(state);
-                        }
-                    }
-                    SummaryStorageOp::Store { account, key, value } => {
-                        let actual_account = account.resolve_storage(state.storage_address);
-                        let actual_key = subst.subst_expr(&mut self.cx, key);
-                        let actual_value = subst.subst_expr(&mut self.cx, value);
-                        let hook = state.storage_store_hooks.get(&actual_account).copied();
-                        let old_value = if hook.is_some() {
-                            let concrete_key = state.constrained_word(&mut self.cx, &actual_key);
-                            let fresh = state.fresh_word(&mut self.cx, "untracked_storage");
-                            let old = state.world.sload_untracked(
-                                &mut self.cx,
-                                executor,
-                                actual_account,
-                                actual_key.clone(),
-                                concrete_key,
-                                fresh,
-                            )?;
-                            state.link_slot_symbols();
-                            Some(old)
-                        } else {
-                            None
-                        };
-                        state.world.sstore(
-                            actual_account,
-                            actual_key.clone(),
-                            actual_value.clone(),
-                        );
-                        if let Some(hook) = hook
-                            && let Some(old_value) = old_value
-                        {
-                            let account_word =
-                                SymExpr::constant(&mut self.cx, address_word(actual_account));
-                            let calldata = self.storage_hook_calldata(
-                                hook.callback_selector,
-                                [account_word, actual_key, old_value, actual_value],
-                            );
-                            let mut hook_siblings = VecDeque::new();
-                            let outcome = self.invoke_storage_hook(
-                                executor,
-                                &mut state,
-                                &mut hook_siblings,
-                                used_paths.saturating_add(reverted.len() + next_active.len()),
-                                hook,
-                                calldata,
-                            )?;
-                            self.collect_hook_step_outcomes(
-                                outcome,
-                                state,
-                                hook_siblings,
-                                &mut next_active,
-                                &mut reverted,
-                            );
-                        } else {
-                            next_active.push_back(state);
-                        }
-                    }
-                }
-            }
-            active = next_active;
-        }
-
-        let mut results = reverted;
-        for mut state in active {
-            if branch.status == CallStatus::Success {
-                for (account, key, value) in &branch.transient_writes {
-                    let actual_account = account.resolve_storage(state.storage_address);
-                    let actual_key = subst.subst_expr(&mut self.cx, key);
-                    let actual_value = subst.subst_expr(&mut self.cx, value);
-                    state.world.tstore(actual_account, actual_key, actual_value);
-                }
-                for log in &branch.logs {
-                    let emitter = subst.subst_expr(&mut self.cx, &log.emitter);
-                    let topics =
-                        log.topics.iter().map(|t| subst.subst_expr(&mut self.cx, t)).collect();
-                    let data_len = subst.subst_expr(&mut self.cx, &log.data_len);
-                    let data = subst.subst_bytes(&mut self.cx, &log.data);
-                    state.record_log(SymbolicLog::new(topics, data_len, data, emitter));
-                }
-            }
-            results.push(CallOutcome { status: branch.status, state });
-        }
-        Ok(results)
-    }
-
-    fn collect_hook_step_outcomes(
-        &self,
-        outcome: StepOutcome,
-        state: PathState,
-        siblings: VecDeque<PathState>,
-        next_active: &mut VecDeque<PathState>,
-        reverted: &mut Vec<CallOutcome>,
-    ) {
-        match outcome {
-            StepOutcome::Continue => next_active.push_back(state),
-            StepOutcome::Revert => reverted.push(CallOutcome { status: CallStatus::Revert, state }),
-            StepOutcome::AssumeRejected => {}
-            _ => reverted.push(CallOutcome { status: CallStatus::Failure, state }),
-        }
-        for mut sibling in siblings {
-            if std::mem::take(&mut sibling.pending_storage_hook_revert) {
-                reverted.push(CallOutcome { status: CallStatus::Revert, state: sibling });
-            } else {
-                next_active.push_back(sibling);
-            }
-        }
+        Ok(())
     }
 }
 
@@ -1640,16 +1497,6 @@ fn verify_branch_symbols(branch: &SummaryBranch, allowed: &HashSet<Symbol>) -> b
     for (_, k, v) in &branch.transient_writes {
         if !checker.check_expr(k) || !checker.check_expr(v) {
             return false;
-        }
-    }
-    for op in &branch.storage_ops {
-        match op {
-            SummaryStorageOp::Load { key, value, .. }
-            | SummaryStorageOp::Store { key, value, .. } => {
-                if !checker.check_expr(key) || !checker.check_expr(value) {
-                    return false;
-                }
-            }
         }
     }
     for log in &branch.logs {

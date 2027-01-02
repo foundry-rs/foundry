@@ -37,6 +37,14 @@ impl SymbolTable {
         }
     }
 
+    fn max_symbol_id(&self) -> u32 {
+        match self {
+            Self::Local(interner) => interner.len() as u32,
+            Self::SharedProducer { count, .. } => *count,
+            Self::SharedWorker { id_base, local_count, .. } => id_base.saturating_add(*local_count),
+        }
+    }
+
     fn intern(&mut self, name: &str) -> Symbol {
         match self {
             Self::Local(interner) => interner.intern_mut(name),
@@ -511,6 +519,11 @@ impl SymCx {
 
     pub(crate) fn symbol_name(&self, symbol: Symbol) -> &str {
         self.symbols.resolve(symbol)
+    }
+
+    /// Returns the highest symbol ID interned so far in this context.
+    pub(crate) fn max_symbol_id(&self) -> u32 {
+        self.symbols.max_symbol_id()
     }
 
     pub(crate) fn mark_replayable_input(&mut self, symbol: Symbol) {

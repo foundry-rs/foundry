@@ -380,10 +380,15 @@ impl SymbolicCalldata {
 
     /// Returns UTF-8 refinement constraint sets (ASCII-only first, then full UTF-8) for any
     /// `UnboundedString` input whose bytes under `model` are not valid UTF-8.
+    ///
+    /// When `extra_len > 0`, extends each invalid string's pinned length by `extra_len` bytes
+    /// (up to `MAX_UNBOUNDED_REPLAY_BYTES`) so multi-byte UTF-8 sequences can be synthesized when
+    /// the original model length cannot hold a valid encoding.
     pub(super) fn unbounded_string_utf8_refinements(
         &self,
         cx: &mut SymCx,
         model: &(impl SymbolicModelLookup + ?Sized),
+        extra_len: usize,
     ) -> Result<Option<[Vec<SymBoolExpr>; 2]>, SymbolicError> {
         let mut needs_refinement = false;
         let mut ascii_constraints = Vec::new();
@@ -405,23 +410,32 @@ impl SymbolicCalldata {
             if std::str::from_utf8(&raw).is_ok() {
                 continue;
             }
+            let Some(target_len) =
+                concrete_len.checked_add(extra_len).filter(|&n| n <= MAX_UNBOUNDED_REPLAY_BYTES)
+            else {
+                return Ok(None);
+            };
             needs_refinement = true;
-            let len_pin = SymBoolExpr::eq_word_const(cx, len, U256::from(concrete_len));
-            ascii_constraints.push(len_pin.clone());
+            let len_pin = SymBoolExpr::eq_word_const(cx, len, U256::from(target_len));
+            if extra_len == 0 {
+                ascii_constraints.push(len_pin.clone());
+            }
             utf8_constraints.push(len_pin);
-            let byte_exprs: Vec<SymExpr> = (0..concrete_len)
+            let byte_exprs: Vec<SymExpr> = (0..target_len)
                 .map(|idx| {
                     let idx_expr = SymExpr::constant(cx, U256::from(idx));
                     SymExpr::array_select_byte(cx, *array, idx_expr)
                 })
                 .collect();
-            for byte in &byte_exprs {
-                ascii_constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Ult,
-                    byte,
-                    U256::from(0x80),
-                ));
+            if extra_len == 0 {
+                for byte in &byte_exprs {
+                    ascii_constraints.push(SymBoolExpr::cmp_word_const(
+                        cx,
+                        SymCmpOp::Ult,
+                        byte,
+                        U256::from(0x80),
+                    ));
+                }
             }
             utf8_constraints.extend(utf8_conditions(cx, &byte_exprs, None));
         }
@@ -1072,7 +1086,7 @@ impl SymbolicAbiValue {
             (Self::FixedBytes { size, word }, DynSolValue::FixedBytes(value, value_size))
                 if size == value_size =>
             {
-                word.assign_model_value(model, U256::from_be_bytes(value.0) >> (256 - size * 8))
+                word.assign_model_value(model, Into::<U256>::into(*value) >> (256 - size * 8))
             }
             (Self::Address { word }, DynSolValue::Address(value)) => {
                 word.assign_model_value(model, address_word(*value))
@@ -1274,7 +1288,7 @@ fn dyn_sol_to_primitive_word(ty: &DynSolType, value: &DynSolValue) -> Option<U25
         }
         (DynSolType::Address, DynSolValue::Address(v)) => Some(address_word(*v)),
         (DynSolType::FixedBytes(size), DynSolValue::FixedBytes(v, v_size)) if size == v_size => {
-            Some(U256::from_be_bytes(v.0))
+            Some((*v).into())
         }
         _ => None,
     }

@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::runtime::solver::normalize::SignedInterval;
-use std::{cell::RefCell, collections::BTreeMap};
+use std::cell::RefCell;
 
 /// Returns whether a query has nonlinear arithmetic between symbolic words or divides by a
 /// constant that is no power of two, the shapes that bit-blasting handles poorly and the integer
@@ -58,21 +58,16 @@ pub(in crate::runtime::solver) fn write_int_query(
     let plan = SmtCsePlan::try_new(constraints, HashMap::default(), &smt_deadline)
         .map_err(|_| "timeout")?;
     let bounds = IntBounds::from_constraints(constraints);
-    let (lut_defs, luts) = collect_shared_const_luts(&plan);
     let writer = IntWriter {
         cx,
         plan: &plan,
         bounds,
-        luts,
         next_let: Cell::new(0),
         depth: Cell::new(0),
         signed_views: RefCell::new(HashMap::default()),
         deadline: &smt_deadline,
     };
     let mut body = String::new();
-    for def in lut_defs {
-        let _ = writeln!(body, "{def}");
-    }
     for (idx, binding) in plan.bindings.iter().enumerate() {
         if smt_deadline.check().is_err() {
             return Err("timeout");
@@ -138,7 +133,6 @@ struct IntWriter<'a> {
     cx: &'a SymCx,
     plan: &'a SmtCsePlan,
     bounds: IntBounds,
-    luts: HashMap<SymExpr, (usize, SymExpr)>,
     next_let: Cell<usize>,
     depth: Cell<usize>,
     signed_views: RefCell<HashMap<SymExpr, Option<SignedView>>>,
@@ -544,9 +538,6 @@ impl IntWriter<'_> {
 
     fn expr_kind(&self, expr: &SymExpr) -> Result<String, &'static str> {
         let _guard = self.enter_depth()?;
-        if let Some((lut_id, selector)) = self.luts.get(expr) {
-            return Ok(format!("(__sym_lut_{lut_id} {})", self.expr(selector)?));
-        }
         if matches!(
             expr.kind(),
             SymExprKind::Ite(..)
@@ -877,35 +868,6 @@ impl IntWriter<'_> {
                 };
                 format!("({func} {} {})", a.term, b.term)
             }
-            SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
-                // Solidity checked-multiplication guard: `y == 0 || (x * y) / y == x` is exact
-                // `x * y < 2^256`, avoiding nonlinear `div`/`mod` over wide quotients.
-                if let Some((x, y)) = match_checked_mul_or_zero_eq_zero(left, right) {
-                    let (a, b) = (self.expr(&x)?, self.expr(&y)?);
-                    return Ok(format!("(>= (* {a} {b}) {WORD})"));
-                }
-                if let Some((x, y, zero_yields_zero)) = match_mul_div_check(left, right) {
-                    let (a, b) = (self.expr(x)?, self.expr(y)?);
-                    return if !self.bounds.interval(y).0.is_zero() {
-                        Ok(format!("(< (* {a} {b}) {WORD})"))
-                    } else if zero_yields_zero {
-                        self.with_terms([a, b], |[a, b]| {
-                            Ok(format!(
-                                "(and (or (= {a} 0) (not (= {b} 0))) (< (* {a} {b}) {WORD}))"
-                            ))
-                        })
-                    } else {
-                        self.with_terms([a, b], |[a, b]| {
-                            Ok(format!(
-                                "(ite (= {b} 0) (= {a} {}) (< (* {a} {b}) {WORD}))",
-                                U256::MAX
-                            ))
-                        })
-                    };
-                }
-                let (a, b) = (self.expr(left)?, self.expr(right)?);
-                format!("(= {a} {b})")
-            }
             SymBoolExprKind::Cmp(op, left, right) => {
                 let (a, b) = (self.expr(left)?, self.expr(right)?);
                 match op {
@@ -1140,154 +1102,6 @@ fn and_const(x: &str, mask: U256) -> Result<String, &'static str> {
         return Err("bit mask with many runs");
     }
     Ok(if terms.len() == 1 { terms.pop().unwrap() } else { format!("(+ {})", terms.join(" ")) })
-}
-
-/// Minimum number of entries in a constant-lookup ITE chain before deduplicating repeated tables
-/// into a shared `(define-fun __sym_lut_N ((__k Int)) Int ...)`.
-const MIN_SHARED_LUT_ENTRIES: usize = 16;
-
-/// Matches a sequential constant-lookup ITE chain starting at key `0`:
-/// `ite(k == 0, v_0, ite(k == 1, v_1, ..., v_n))`.
-fn match_const_lut(expr: &SymExpr) -> Option<(SymExpr, Vec<U256>)> {
-    let mut cur = expr;
-    let mut selector: Option<&SymExpr> = None;
-    let mut table = Vec::new();
-    let mut expected_key = 0u64;
-    while let SymExprKind::Ite(cond, then_expr, else_expr) = cur.kind()
-        && let SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) = cond.kind()
-        && let Some((key_expr, key_const)) =
-            right.as_const().map(|c| (left, c)).or_else(|| left.as_const().map(|c| (right, c)))
-        && key_const == U256::from(expected_key)
-        && let Some(val) = then_expr.as_const()
-        && selector.is_none_or(|sel| sel == key_expr)
-    {
-        selector = Some(key_expr);
-        table.push(val);
-        expected_key = expected_key.checked_add(1)?;
-        cur = else_expr;
-    }
-    if table.len() < MIN_SHARED_LUT_ENTRIES {
-        return None;
-    }
-    let default_val = cur.as_const()?;
-    table.push(default_val);
-    Some((selector?.clone(), table))
-}
-
-/// Collects constant-lookup ITE chains whose exact table appears for two or more distinct
-/// expressions in `plan`, returning shared `(define-fun __sym_lut_N ...)` definitions and a map
-/// from each root `SymExpr` to `(lut_id, selector_expr)`.
-fn collect_shared_const_luts(
-    plan: &SmtCsePlan,
-) -> (Vec<String>, HashMap<SymExpr, (usize, SymExpr)>) {
-    let mut by_table: BTreeMap<Vec<U256>, Vec<(SymExpr, SymExpr)>> = BTreeMap::new();
-    for expr in plan.expr_visits.keys() {
-        if let Some((selector, table)) = match_const_lut(expr) {
-            by_table.entry(table).or_default().push((expr.clone(), selector));
-        }
-    }
-    let mut defs = Vec::new();
-    let mut lut_map = HashMap::default();
-    for (table, roots) in by_table {
-        if roots.len() < 2 {
-            continue;
-        }
-        let id = defs.len();
-        let mut def = format!("(define-fun __sym_lut_{id} ((__k Int)) Int ");
-        let last = table.len() - 1;
-        for (idx, val) in table[..last].iter().enumerate() {
-            let _ = write!(def, "(ite (= __k {idx}) {val} ");
-        }
-        let _ = write!(def, "{}", table[last]);
-        for _ in 0..last {
-            def.push(')');
-        }
-        def.push(')');
-        defs.push(def);
-        for (root, selector) in roots {
-            lut_map.insert(root, (id, selector));
-        }
-    }
-    (defs, lut_map)
-}
-
-/// Matches `((x * y) u/ y) == x` or `ite(y == 0, 0, (x * y) u/ y) == x` (in either operand order).
-///
-/// Returns `(x, y, zero_yields_zero)`.
-fn match_mul_div_check<'a>(
-    left: &'a SymExpr,
-    right: &'a SymExpr,
-) -> Option<(&'a SymExpr, &'a SymExpr, bool)> {
-    match_mul_div_check_ordered(left, right).or_else(|| match_mul_div_check_ordered(right, left))
-}
-
-fn match_mul_div_check_ordered<'a>(
-    x: &'a SymExpr,
-    rhs: &'a SymExpr,
-) -> Option<(&'a SymExpr, &'a SymExpr, bool)> {
-    let (div_expr, guarded_zero_operand) = match rhs.kind() {
-        SymExprKind::Ite(cond, then_expr, else_expr) => {
-            if then_expr.as_const().is_some_and(|c| c.is_zero())
-                && let Some(zero_op) = cond.zero_check_operand()
-            {
-                (else_expr, Some(zero_op))
-            } else if else_expr.as_const().is_some_and(|c| c.is_zero())
-                && let SymBoolExprKind::Not(inner) = cond.kind()
-                && let Some(zero_op) = inner.zero_check_operand()
-            {
-                (then_expr, Some(zero_op))
-            } else {
-                return None;
-            }
-        }
-        _ => (rhs, None),
-    };
-    let SymExprKind::BinOp(SymBinOp::UDiv, mul_expr, denom) = div_expr.kind() else {
-        return None;
-    };
-    if let Some(zero_op) = guarded_zero_operand
-        && zero_op != denom
-    {
-        return None;
-    }
-    let SymExprKind::BinOp(SymBinOp::Mul, a, b) = mul_expr.kind() else {
-        return None;
-    };
-    let matches_operands = (a == x && b == denom) || (b == x && a == denom);
-    matches_operands.then_some((x, denom, guarded_zero_operand.is_some()))
-}
-
-/// Matches Solidity's checked-multiplication assertion `((y == 0) | ((x * y) / y == x)) == 0`,
-/// returning `(x, y)` so the caller can emit `(>= (* x y) 2^256)` directly.
-fn match_checked_mul_or_zero_eq_zero(
-    left: &SymExpr,
-    right: &SymExpr,
-) -> Option<(SymExpr, SymExpr)> {
-    let or_expr = if right.as_const().is_some_and(|c| c.is_zero()) {
-        left
-    } else if left.as_const().is_some_and(|c| c.is_zero()) {
-        right
-    } else {
-        return None;
-    };
-    let SymExprKind::BinOp(SymBinOp::Or, a, b) = or_expr.kind() else {
-        return None;
-    };
-    let (ca, cb) = (a.bool_word_condition()?, b.bool_word_condition()?);
-    for (zero_cond, div_cond) in [(&ca, &cb), (&cb, &ca)] {
-        let Some(y_zero) = zero_cond.zero_check_operand() else {
-            continue;
-        };
-        let SymBoolExprKind::Cmp(SymCmpOp::Eq, lhs, rhs) = div_cond.kind() else {
-            continue;
-        };
-        if let Some((x, y, _)) = match_mul_div_check(lhs, rhs)
-            && y == y_zero
-        {
-            return Some((x.clone(), y.clone()));
-        }
-    }
-    None
 }
 
 #[cfg(test)]

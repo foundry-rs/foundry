@@ -960,3 +960,57 @@ contract SymbolicLoopFreeBranches {
     assert_eq!(res["symbolic"]["status"], "incomplete", "{res}");
     assert_eq!(res["symbolic"]["solver"]["stats"]["paths"], 200, "{res}");
 }
+
+// Automatic CHC loop proving must fail closed when the loop body reads storage (`SLOAD`), so a
+// loop-index-dependent storage read is never promoted to a loop-invariant parameter and falsely
+// proven safe.
+#[forgetest_init]
+fn symbolic_chc_rejects_loop_index_dependent_sload(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicChcSload.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+contract SymbolicChcSload {
+    function setUp() public {
+        assembly {
+            sstore(5, 1)
+        }
+    }
+
+    function check_raw_sload_loop_not_false_pass(uint256 n) external view {
+        uint256 total = 0;
+        for (uint256 i = 0; i < n; i++) {
+            uint256 v;
+            assembly {
+                v := sload(i)
+            }
+            unchecked {
+                total += v;
+            }
+        }
+        assert(total == 0);
+    }
+}
+"#,
+    );
+
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-unbounded",
+            "--json",
+            "--match-contract",
+            "SymbolicChcSload$",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let res = json_test_result(&out, "check_raw_sload_loop_not_false_pass(uint256)");
+    assert_eq!(res["symbolic"]["status"], "fail_counterexample", "{res}");
+    assert_eq!(res["symbolic"]["replay"]["status"], "confirmed", "{res}");
+}

@@ -313,7 +313,6 @@ impl SmtLibSubprocessSolver {
             int_encoding_races: self.int_encoding_races,
             int_encoding_unsat: self.int_encoding_unsat,
             used_default_length: false,
-            unbounded: false,
             summaries_built: 0,
             summary_hits: 0,
         }

@@ -224,7 +224,7 @@ impl SymBoolExpr {
                 let (small, large) = if strict { (high, low) } else { (low, high) };
                 if small.as_const().is_some_and(|value| value.is_zero())
                     || large.as_const() == Some(U256::MAX)
-                    || is_const_mask_subset(small, large)
+                    || low_masked_source_any(small) == Some(large)
                 {
                     Self::constant(cx, !strict)
                 } else {

@@ -416,7 +416,6 @@
         "smt_max_query_time_ms": { "type": "integer", "minimum": 0 },
         "int_encoding_races": { "type": "integer", "minimum": 0 },
         "int_encoding_unsat": { "type": "integer", "minimum": 0 },
-        "unbounded": { "type": "boolean" },
         "summaries_built": { "type": "integer", "minimum": 0 },
         "summary_hits": { "type": "integer", "minimum": 0 }
       }

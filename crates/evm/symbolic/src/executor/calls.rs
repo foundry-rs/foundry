@@ -2393,7 +2393,7 @@ impl SymbolicExecutor {
         let outcomes = if let Some(summary_outcomes) = self.try_apply_summary(
             executor,
             state,
-            &child,
+            &mut child,
             &child_code,
             &call_input,
             &in_size,

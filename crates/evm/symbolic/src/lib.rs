@@ -795,9 +795,6 @@ pub struct SymbolicStats {
     /// `symbolic.default_dynamic_length`, because no other setting covers it.
     #[serde(skip)]
     pub used_default_length: bool,
-    /// Whether strict unbounded proof mode was active during the run.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unbounded: bool,
     /// Number of compositional function summaries constructed during the run.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub summaries_built: usize,
@@ -826,7 +823,6 @@ impl SymbolicStats {
             int_encoding_races: self.int_encoding_races.saturating_add(other.int_encoding_races),
             int_encoding_unsat: self.int_encoding_unsat.saturating_add(other.int_encoding_unsat),
             used_default_length: self.used_default_length || other.used_default_length,
-            unbounded: self.unbounded || other.unbounded,
             summaries_built: self.summaries_built.saturating_add(other.summaries_built),
             summary_hits: self.summary_hits.saturating_add(other.summary_hits),
         }

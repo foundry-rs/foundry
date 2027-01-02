@@ -713,6 +713,17 @@ impl SymbolicExecutor {
             || state.world.in_legacy_failed_call()
         {
             Ok(CallStatus::Success)
+        } else if state.invariant_assume {
+            if Self::has_failed_assertion(state)
+                || !self.assume_global_fail_slot_clear(executor, state)?
+            {
+                Ok(CallStatus::Failure)
+            } else if !state.settle_expectations() {
+                state.returned_unmet = true;
+                Ok(Self::failed_call_status(sequence, state, CallStatus::Revert))
+            } else {
+                Ok(CallStatus::Success)
+            }
         } else if Self::has_failed_assertion(state) || self.global_fail_slot_set(executor, state)? {
             Ok(CallStatus::Failure)
         } else if !state.settle_expectations() {

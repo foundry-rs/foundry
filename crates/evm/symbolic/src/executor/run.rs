@@ -1017,14 +1017,16 @@ impl SymbolicExecutor {
                         Some(op) => {
                             let _step_span =
                                 trace_span!("symbolic_step", pc = state.pc, op).entered();
-                            self.bounded_step(
+                            let outcome = self.bounded_step(
                                 &input.executor,
                                 code,
                                 &mut state,
                                 &mut worklist,
                                 *completed_paths,
                                 op,
-                            )?
+                            )?;
+                            self.check_timeout()?;
+                            outcome
                         }
                         None if state.mock_reverts => {
                             self.classify_revert(&input.executor, &mut state)?
@@ -1294,6 +1296,7 @@ impl SymbolicExecutor {
             });
         }
 
+        self.check_timeout()?;
         debug!(completed_paths = *completed_paths, "symbolic execution safe");
         Ok(SymbolicRunResult::Safe {
             stats: self.stats_with_paths(*completed_paths),
@@ -1438,41 +1441,133 @@ impl SymbolicExecutor {
     }
 
     /// Refines `model` so every `UnboundedString` across `calldatas` evaluates to valid UTF-8,
-    /// trying ASCII-only constraints first and then full UTF-8 constraints.
+    /// trying ASCII-only constraints first, then full UTF-8 at the model's length, and finally
+    /// extending invalid string lengths by 1..=3 bytes so multi-byte UTF-8 sequences can fit.
     pub(super) fn refine_unbounded_string_utf8_model(
         &mut self,
         state: &PathState,
         calldatas: &[&SymbolicCalldata],
-        model: SymbolicModel,
+        mut model: SymbolicModel,
     ) -> Result<SymbolicModel, SymbolicError> {
-        let mut needs_refinement = false;
-        let mut ascii_extra = Vec::new();
-        let mut utf8_extra = Vec::new();
-        for calldata in calldatas {
-            if let Some([ascii, utf8]) =
-                calldata.unbounded_string_utf8_refinements(&mut self.cx, &model)?
-            {
-                needs_refinement = true;
-                ascii_extra.extend(ascii);
-                utf8_extra.extend(utf8);
-            }
-        }
-        if !needs_refinement {
-            return Ok(model);
-        }
+        const MAX_UTF8_REFINEMENT_ROUNDS: usize = 4;
+
         let replayable_storage = state.world.replay_storage_symbols();
-        for extra in [ascii_extra, utf8_extra] {
-            let mut constraints = state.constraints.clone();
-            constraints.extend(extra);
-            if let Ok(candidate) = self.solver.model_with_replayable_storage(
-                &mut self.cx,
-                &constraints,
-                &replayable_storage,
-            ) {
-                return Ok(candidate);
+        let mut accumulated_extra = Vec::new();
+        for _ in 0..MAX_UTF8_REFINEMENT_ROUNDS {
+            let mut needs_refinement = false;
+            let mut ascii_extra = Vec::new();
+            let mut utf8_extra = Vec::new();
+            for calldata in calldatas {
+                if let Some([ascii, utf8]) =
+                    calldata.unbounded_string_utf8_refinements(&mut self.cx, &model, 0)?
+                {
+                    needs_refinement = true;
+                    ascii_extra.extend(ascii);
+                    utf8_extra.extend(utf8);
+                }
+            }
+            if !needs_refinement {
+                return Ok(model);
+            }
+            let mut refined = None;
+            for extra in [ascii_extra, utf8_extra] {
+                let mut constraints = state.constraints.clone();
+                constraints.extend(accumulated_extra.iter().cloned());
+                constraints.extend(extra.iter().cloned());
+                if let Ok(candidate) = self.solver.model_with_replayable_storage(
+                    &mut self.cx,
+                    &constraints,
+                    &replayable_storage,
+                ) {
+                    refined = Some((candidate, extra));
+                    break;
+                }
+            }
+            if refined.is_none() {
+                for extra_len in 1..=3 {
+                    let mut extended_utf8 = Vec::new();
+                    let mut ok = true;
+                    for calldata in calldatas {
+                        match calldata.unbounded_string_utf8_refinements(
+                            &mut self.cx,
+                            &model,
+                            extra_len,
+                        )? {
+                            Some([_, utf8]) => extended_utf8.extend(utf8),
+                            None => {
+                                if calldata
+                                    .unbounded_string_utf8_refinements(&mut self.cx, &model, 0)?
+                                    .is_some()
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !ok || extended_utf8.is_empty() {
+                        continue;
+                    }
+                    let mut constraints = state.constraints.clone();
+                    constraints.extend(accumulated_extra.iter().cloned());
+                    constraints.extend(extended_utf8.iter().cloned());
+                    if let Ok(candidate) = self.solver.model_with_replayable_storage(
+                        &mut self.cx,
+                        &constraints,
+                        &replayable_storage,
+                    ) {
+                        refined = Some((candidate, extended_utf8));
+                        break;
+                    }
+                }
+            }
+            let Some((candidate, chosen_extra)) = refined else {
+                return Err(SymbolicError::InvalidUtf8StringModel);
+            };
+            accumulated_extra.extend(chosen_extra);
+            model = candidate;
+        }
+        for calldata in calldatas {
+            if calldata.unbounded_string_utf8_refinements(&mut self.cx, &model, 0)?.is_some() {
+                return Err(SymbolicError::InvalidUtf8StringModel);
             }
         }
-        Err(SymbolicError::InvalidUtf8StringModel)
+        Ok(model)
+    }
+
+    /// Runs `materialize` with `model` and, if it hits [`SymbolicError::ReplayLengthLimit`],
+    /// retries once with all `calldatas` constrained to `MAX_UNBOUNDED_REPLAY_BYTES`.
+    pub(super) fn materialize_with_replay_retry<T>(
+        &mut self,
+        state: &PathState,
+        calldatas: &[&SymbolicCalldata],
+        model: SymbolicModel,
+        counterexample: bool,
+        mut materialize: impl FnMut(&mut Self, SymbolicModel) -> Result<T, SymbolicError>,
+    ) -> Result<T, SymbolicError> {
+        match materialize(self, model) {
+            Ok(value) => Ok(value),
+            Err(err @ SymbolicError::ReplayLengthLimit(_)) => {
+                // When short witness preferences were unsatisfiable, the unconstrained fallback
+                // may have picked an arbitrarily large dynamic length even though a replayable
+                // witness exists within `MAX_UNBOUNDED_REPLAY_BYTES`. Retry once bounded to the
+                // replay limit before reporting `ReplayLengthLimit`.
+                let mut replay_bounds = Vec::new();
+                for calldata in calldatas {
+                    replay_bounds.extend(calldata.replay_length_limit_constraints(&mut self.cx));
+                }
+                if replay_bounds.is_empty() {
+                    return Err(err);
+                }
+                let mut bounded_state = state.clone();
+                bounded_state.constraints.extend(replay_bounds);
+                let Ok(bounded_model) = self.witness_model(&bounded_state, counterexample) else {
+                    return Err(err);
+                };
+                materialize(self, bounded_model)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Materializes the root call input for `state` from a solver model, and returns the model.
@@ -1486,38 +1581,19 @@ impl SymbolicExecutor {
             .root_calldata
             .as_ref()
             .ok_or(SymbolicError::Unsupported("missing root symbolic calldata"))?;
-        let mut model = self.witness_model(state, counterexample)?;
-        let try_materialize =
-            |this: &mut Self,
-             model: SymbolicModel|
-             -> Result<(SymbolicConcreteInput, SymbolicModel), SymbolicError> {
+        let model = self.witness_model(state, counterexample)?;
+        self.materialize_with_replay_retry(
+            state,
+            &[calldata],
+            model,
+            counterexample,
+            |this, model| {
                 let model = this.refine_unbounded_string_utf8_model(state, &[calldata], model)?;
                 let args = calldata.model_to_args(&mut this.cx, &model)?;
                 let calldata_bytes = Bytes::from(function.abi_encode_input(&args)?);
                 Ok((SymbolicConcreteInput { args, calldata: calldata_bytes }, model))
-            };
-
-        match try_materialize(self, model) {
-            Ok(materialized) => Ok(materialized),
-            Err(err @ SymbolicError::ReplayLengthLimit(_)) => {
-                // When short witness preferences were unsatisfiable, the unconstrained fallback
-                // may have picked an arbitrarily large dynamic length even though a replayable
-                // witness exists within `MAX_UNBOUNDED_REPLAY_BYTES`. Retry once bounded to the
-                // replay limit before reporting `ReplayLengthLimit`.
-                let replay_bounds = calldata.replay_length_limit_constraints(&mut self.cx);
-                if replay_bounds.is_empty() {
-                    return Err(err);
-                }
-                let mut bounded_state = state.clone();
-                bounded_state.constraints.extend(replay_bounds);
-                let Ok(bounded_model) = self.witness_model(&bounded_state, counterexample) else {
-                    return Err(err);
-                };
-                model = bounded_model;
-                try_materialize(self, model)
-            }
-            Err(err) => Err(err),
-        }
+            },
+        )
     }
 
     pub(super) fn run_invariant_inner(
@@ -2335,7 +2411,6 @@ impl SymbolicExecutor {
         SymbolicStats {
             paths,
             used_default_length: self.cx.used_default_length,
-            unbounded: self.config.unbounded,
             summaries_built: self.summary_cache.summaries_built,
             summary_hits: self.summary_cache.summary_hits,
             ..self.solver.stats()
