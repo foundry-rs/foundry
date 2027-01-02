@@ -20,6 +20,7 @@ use anvil::{NodeConfig, spawn};
 use axum::{Router, body::Bytes as BodyBytes, http::StatusCode, response::IntoResponse};
 use evm2::interpreter::op as opcode;
 use forge_script_sequence::ScriptSequence;
+use foundry_common::tempo::lane_nonce;
 use foundry_compilers::{PathStyle, artifacts::EvmVersion};
 use foundry_evm::{constants::CALLER, hardfork::TempoHardfork};
 use foundry_test_utils::{
@@ -8980,6 +8981,15 @@ contract IdenticalTransfers is Script {
         token.transfer(recipient, 1);
         vm.stopBroadcast();
     }
+
+    function runForks(string[2] memory urls) external {
+        for (uint256 i; i < urls.length; i++) {
+            vm.createSelectFork(urls[i]);
+            vm.broadcast();
+            ITIP20Transfer(0x20C0000000000000000000000000000000000001)
+                .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
+        }
+    }
 }
 "#;
 
@@ -9155,77 +9165,37 @@ Error: transaction 1 reuses nonce 4 of Tempo nonce key 42 from 0xf39Fd6e51aad88F
 
 #[forgetest_init]
 async fn tempo_script_reserves_dropped_lane_nonce_across_forks(prj: _, cmd: _) {
-    let script = prj.add_script(
-        "Lane.s.sol",
-        r#"
-import "forge-std/Script.sol";
-
-interface Token {
-    function transfer(address, uint256) external returns (bool);
-}
-
-contract Lane is Script {
-    function run(string[2] memory urls) external {
-        for (uint256 i; i < urls.length; i++) {
-            vm.createSelectFork(urls[i]);
-            vm.broadcast();
-            Token(0x20C0000000000000000000000000000000000001)
-                .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
-        }
-    }
-}
-"#,
-    );
-    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let script = prj.add_script("IdenticalTransfers.s.sol", TEMPO_IDENTICAL_TRANSFERS_SCRIPT);
+    let (api, node) = spawn(NodeConfig::test_tempo()).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     // Drop the first transaction after acceptance but before Forge receives its hash.
-    let rpc = spawn_rpc_proxy_mapping_method(
-        handle.http_endpoint(),
-        "eth_sendRawTransaction",
-        move |_, result| {
-            if !api.anvil_get_auto_mine().unwrap() {
-                let hash = result.as_str().unwrap().parse().unwrap();
-                futures::executor::block_on(async {
-                    assert_eq!(api.anvil_drop_transaction(hash).await.unwrap(), Some(hash));
-                    api.anvil_set_auto_mine(true).await.unwrap();
-                });
-            }
-            result
-        },
-    )
-    .await;
-    let args = [
-        "script",
-        script.to_str().unwrap(),
-        "--sig",
-        "run(string[2])",
-        &format!("[{rpc},{}]", handle.http_endpoint()),
-        "--private-key",
-        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        "--tempo.nonce-key",
-        "42",
-        "--timeout",
-        "1",
-    ];
-    cmd.args(args).args(["--rpc-url", &rpc, "--broadcast"]);
+    let drop_tx = move |_: &Value, result: Value| {
+        if !api.anvil_get_auto_mine().unwrap() {
+            let hash = result.as_str().unwrap().parse().unwrap();
+            futures::executor::block_on(async {
+                assert_eq!(api.anvil_drop_transaction(hash).await.unwrap(), Some(hash));
+                api.anvil_set_auto_mine(true).await.unwrap();
+            });
+        }
+        result
+    };
+    let url = node.http_endpoint();
+    let rpc = spawn_rpc_proxy_mapping_method(url.clone(), "eth_sendRawTransaction", drop_tx).await;
+    let dev = node.dev_wallets().next().unwrap();
+    let key = hex::encode_prefixed(dev.to_bytes());
+    let urls = format!("[{rpc},{url}]");
+    let args = ["script", script.to_str().unwrap(), "--sig", "runForks(string[2])", &urls];
+    let opts = ["--private-key", &key, "--tempo.nonce-key", "42", "--timeout", "1"];
+
+    cmd.args(args).args(opts).args(["--rpc-url", &rpc, "--broadcast"]);
     cmd.assert_failure().stderr_eq(str![[r#"
 ...
 Error: chain 31337 (sequence #2): transaction 0 reuses nonce 0 of Tempo nonce key 42 from [..], which an earlier transaction of this script already uses
 
 "#]]);
-    cmd.forge_fuse().args(args).args(["--multi", "--resume"]);
-    cmd.assert_success().stdout_eq(str![[r#"
-...
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-...
-"#]]);
-    let sender = handle.dev_accounts().next().unwrap();
-    assert_eq!(
-        foundry_common::tempo::lane_nonce(&handle.http_provider(), sender, U256::from(42))
-            .await
-            .unwrap(),
-        2
-    );
+    cmd.forge_fuse().args(args).args(opts).args(["--multi", "--resume"]);
+    cmd.assert_success().stdout_eq(str!["...\nONCHAIN EXECUTION COMPLETE & SUCCESSFUL.\n...\n"]);
+    assert_eq!(lane_nonce(&node.http_provider(), dev.address(), U256::from(42)).await.unwrap(), 2);
 }
 
 // A lane transaction signed but not sent before `--resume` keeps its lane nonce, so the

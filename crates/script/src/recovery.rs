@@ -1459,51 +1459,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let signer = foundry_wallets::utils::create_local_signer(ROOT_PRIVATE_KEY).unwrap();
         // Even the default nonce key can produce identical signatures on two forks.
-        let request = TempoTransactionRequest {
-            nonce_key: Some(U256::ZERO),
-            valid_before: None,
-            ..expiring_request(signer.address(), 4217, 0)
-        };
-        let deployment = ScriptSequence::<TempoNetwork> {
-            chain: 4217,
-            transactions: [TransactionWithMetadata::from_tx_request(TransactionMaybeSigned::new(
-                request.clone(),
-            ))]
-            .into(),
-            ..Default::default()
-        };
-        let data = SequenceData::Multi(MultiChainSequence {
-            deployments: vec![deployment; 2],
-            path: dir.path().join("broadcast.json"),
-            sensitive_path: dir.path().join("cache.json"),
-            timestamp: 0,
-        });
-        let paths = data.paths();
+        let mut request = expiring_request(signer.address(), 4217, 0).with_nonce_key(U256::ZERO);
+        request.valid_before = None;
+        let tx = TransactionMaybeSigned::<TempoNetwork>::new(request.clone());
+        let transactions = [TransactionWithMetadata::from_tx_request(tx)].into();
+        let fork = ScriptSequence { chain: 4217, transactions, ..Default::default() };
+        let multi = MultiChainSequence { deployments: vec![fork; 2], ..Default::default() };
+        let mut data = SequenceData::Multi(multi);
+        let paths = (dir.path().join("broadcast.json"), dir.path().join("cache.json"));
+        data.set_paths(paths.clone());
         let mut store = RecoveryStore::create(data, false, None).unwrap();
+
         let payload = sign_tempo_payload(request, &signer);
         let hash = store.persist_signed_payload(0, 0, payload.clone(), true).unwrap();
         assert_eq!(store.persist_signed_payload(0, 0, payload.clone(), true).unwrap(), hash);
-        assert_eq!(
-            store.persist_signed_payload(1, 0, payload, true).unwrap_err().to_string(),
-            format!("transaction {hash} already belongs to another operation on chain 4217")
-        );
+        let err = store.persist_signed_payload(1, 0, payload, true).unwrap_err();
+        let msg = format!("transaction {hash} already belongs to another operation on chain 4217");
+        assert_eq!(err.to_string(), msg);
         assert!(store.signed_payload(1, 0).is_none());
 
         // Older snapshots may have saved both signatures before either receipt arrived.
         let mut duplicate = store.plan.deployments[0].attempts[0].clone();
         duplicate.id = B256::random();
         duplicate.members[0] = store.plan.deployments[1].operations[0].id;
-        store.plan.deployments[1].attempts.push(duplicate);
-        write_plan(&store.path, &store.plan).unwrap();
+        store.persist_attempt(1, duplicate).unwrap();
         drop(store);
         let lock = RecoveryLock::acquire(&paths).unwrap();
         let err = RecoveryStore::<TempoNetwork>::load(&paths, false, lock).err().unwrap();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "multiple operations on chain 4217 share Tempo transaction {hash} in the recovery snapshot"
-            )
+        let msg = format!(
+            "multiple operations on chain 4217 share Tempo transaction {hash} in the recovery snapshot"
         );
+        assert_eq!(err.to_string(), msg);
     }
 
     fn sign_tempo_sponsor(
