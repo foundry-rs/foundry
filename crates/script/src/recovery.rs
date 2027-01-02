@@ -5,7 +5,7 @@ use crate::{
 use alloy_consensus::{Transaction, transaction::SignerRecoverable};
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_network::{Network, TransactionBuilder, TransactionResponse};
-use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
+use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256, map::HashSet};
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use forge_script_sequence::{DRY_RUN_DIR, ScriptSequence, TransactionWithMetadata, now};
 use foundry_common::{FoundryTransactionBuilder, TransactionMaybeSigned};
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-use tempo_primitives::transaction::{TEMPO_EXPIRING_NONCE_KEY, TempoTxEnvelope};
+use tempo_primitives::transaction::{TEMPO_EXPIRING_NONCE_KEY, TEMPO_TX_TYPE_ID, TempoTxEnvelope};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -68,6 +68,12 @@ struct OperationId {
 pub(crate) struct SignedPayload {
     pub(crate) payload: Bytes,
     pub(crate) hash: B256,
+}
+
+impl SignedPayload {
+    fn is_tempo_aa(&self) -> bool {
+        self.payload.first() == Some(&TEMPO_TX_TYPE_ID)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -357,7 +363,7 @@ where
             .iter()
             .enumerate()
             .filter(|(i, other)| {
-                *i == sequence || (replay_hash.is_some() && other.chain == deployment.chain)
+                *i == sequence || (signed.is_tempo_aa() && other.chain == deployment.chain)
             })
             .flat_map(|(_, other)| &other.attempts)
         {
@@ -370,6 +376,13 @@ where
                     None => payload.hash == signed.hash,
                 }
             {
+                if replay_hash.is_none() {
+                    bail!(
+                        "transaction {} already belongs to another operation on chain {}",
+                        signed.hash,
+                        deployment.chain
+                    );
+                }
                 bail!(
                     "transaction {index} is identical to an earlier transaction of this script ({}) and would be rejected as a replay; identical Tempo expiring nonce transactions are only distinct from the T12 hardfork (TIP-1106)",
                     signed.hash
@@ -852,6 +865,7 @@ where
         N::TxEnvelope: SignerRecoverable,
         N::TransactionRequest: FoundryTransactionBuilder<N>,
     {
+        let mut tempo_hashes = HashSet::<(u64, B256)>::default();
         for (sequence, deployment) in self.deployments.iter().enumerate() {
             let data = &self.data.sequences()[sequence];
             if self.batch && deployment.attempts.is_empty() {
@@ -952,6 +966,17 @@ where
                         };
                         if validated != *payload {
                             bail!("recovery snapshot signed payload does not match its hash");
+                        }
+                        // Resume reconciles by hash before it considers resubmitting an attempt.
+                        if !self.batch
+                            && payload.is_tempo_aa()
+                            && !tempo_hashes.insert((deployment.chain, payload.hash))
+                        {
+                            bail!(
+                                "multiple operations on chain {} share Tempo transaction {} in the recovery snapshot",
+                                deployment.chain,
+                                payload.hash
+                            );
                         }
                     }
                     AttemptKind::Legacy { .. } if !self.batch => {
@@ -1425,6 +1450,58 @@ mod tests {
             store.persist_signed_payload(2, 0, payload, true).unwrap_err().to_string(),
             format!(
                 "transaction 0 is identical to an earlier transaction of this script ({hash}) and would be rejected as a replay; identical Tempo expiring nonce transactions are only distinct from the T12 hardfork (TIP-1106)"
+            )
+        );
+    }
+
+    #[test]
+    fn tempo_receipt_cannot_complete_independent_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = foundry_wallets::utils::create_local_signer(ROOT_PRIVATE_KEY).unwrap();
+        // Even the default nonce key can produce identical signatures on two forks.
+        let request = TempoTransactionRequest {
+            nonce_key: Some(U256::ZERO),
+            valid_before: None,
+            ..expiring_request(signer.address(), 4217, 0)
+        };
+        let deployment = ScriptSequence::<TempoNetwork> {
+            chain: 4217,
+            transactions: [TransactionWithMetadata::from_tx_request(TransactionMaybeSigned::new(
+                request.clone(),
+            ))]
+            .into(),
+            ..Default::default()
+        };
+        let data = SequenceData::Multi(MultiChainSequence {
+            deployments: vec![deployment; 2],
+            path: dir.path().join("broadcast.json"),
+            sensitive_path: dir.path().join("cache.json"),
+            timestamp: 0,
+        });
+        let paths = data.paths();
+        let mut store = RecoveryStore::create(data, false, None).unwrap();
+        let payload = sign_tempo_payload(request, &signer);
+        let hash = store.persist_signed_payload(0, 0, payload.clone(), true).unwrap();
+        assert_eq!(store.persist_signed_payload(0, 0, payload.clone(), true).unwrap(), hash);
+        assert_eq!(
+            store.persist_signed_payload(1, 0, payload, true).unwrap_err().to_string(),
+            format!("transaction {hash} already belongs to another operation on chain 4217")
+        );
+        assert!(store.signed_payload(1, 0).is_none());
+
+        // Older snapshots may have saved both signatures before either receipt arrived.
+        let mut duplicate = store.plan.deployments[0].attempts[0].clone();
+        duplicate.id = B256::random();
+        duplicate.members[0] = store.plan.deployments[1].operations[0].id;
+        store.plan.deployments[1].attempts.push(duplicate);
+        write_plan(&store.path, &store.plan).unwrap();
+        drop(store);
+        let lock = RecoveryLock::acquire(&paths).unwrap();
+        let err = RecoveryStore::<TempoNetwork>::load(&paths, false, lock).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "multiple operations on chain 4217 share Tempo transaction {hash} in the recovery snapshot"
             )
         );
     }

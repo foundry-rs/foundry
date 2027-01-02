@@ -1178,6 +1178,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             self.args.confirmations,
         );
 
+        // RPC changes split a chain into sequences, but an unmined lane nonce is still reserved.
+        let mut used_lane_nonces = HashSet::<(u64, Address, U256, u64)>::default();
         for i in 0..self.sequence.sequences().len() {
             let mut missing_receipt = false;
             // In multichain runs, errors from a sequence are prefixed with its chain.
@@ -1306,7 +1308,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     // lane nonces of transactions signed earlier that may not have landed yet. A
                     // lane nonce used twice is rejected before anything is sent.
                     let mut lane_nonces = HashMap::<(Address, U256), u64>::default();
-                    let mut used_lane_nonces = HashSet::<(Address, U256, u64)>::default();
+                    let mut reserve_lane_nonce = |index, from, key, nonce| -> Result<()> {
+                        if !used_lane_nonces.insert((sequence_chain, from, key, nonce)) {
+                            bail!(
+                                "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses"
+                            );
+                        }
+                        Ok(())
+                    };
                     let mut transactions = Vec::with_capacity(remaining_indices.len());
                     for index in remaining_indices {
                         let tx_with_metadata = &sequence.transactions[index];
@@ -1329,11 +1338,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             && is_lane_nonce_key(key)
                         {
                             let nonce = request.nonce().unwrap_or_default();
-                            if !used_lane_nonces.insert((from, key, nonce)) {
-                                bail!(
-                                    "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses"
-                                );
-                            }
+                            reserve_lane_nonce(index, from, key, nonce)?;
                             let next = nonce + 1;
                             lane_nonces
                                 .entry((from, key))
@@ -1389,8 +1394,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                             lane_nonce(provider.as_ref(), from, key).await?,
                                         ),
                                     };
+                                    reserve_lane_nonce(index, from, key, *next)?;
                                     tx.set_nonce(*next);
-                                    used_lane_nonces.insert((from, key, *next));
                                     *next += 1;
                                 }
 
