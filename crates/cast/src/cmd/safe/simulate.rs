@@ -1,10 +1,4 @@
-use super::{
-    SafeRpcOpts,
-    contracts::{ISafe, ISimulateTxAccessor, SIMULATE_TX_ACCESSOR_V1_4_1},
-    deploy::ensure_contract,
-    rpc_provider,
-    service::SafeServiceOpts,
-};
+use super::{SafeRpcOpts, deploy::ensure_contract, rpc_provider};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, B256, Bytes, U256, hex};
 use alloy_provider::Provider;
@@ -13,6 +7,10 @@ use alloy_sol_types::{SolCall, SolValue};
 use clap::Args;
 use eyre::{Context, Result, ensure};
 use foundry_cli::json::print_json_object;
+use foundry_common::safe::{
+    contracts::{ISafe, ISimulateTxAccessor, SIMULATE_TX_ACCESSOR_V1_4_1},
+    service::SafeServiceOpts,
+};
 use serde_json::json;
 
 /// CLI arguments for `cast safe simulate`.

@@ -1,14 +1,16 @@
-use super::{
-    SafeRpcOpts, rpc_provider,
-    service::{SafeDelegatesResponse, SafeServiceOpts},
-    signing::sign_delegate,
-};
+use super::{SafeRpcOpts, rpc_provider};
 use alloy_primitives::Address;
 use alloy_signer::Signer;
 use clap::Args;
 use eyre::{Context, Result, ensure};
 use foundry_cli::json::{print_json_object, print_scalar};
-use foundry_common::sh_status;
+use foundry_common::{
+    safe::{
+        service::{SafeDelegatesResponse, SafeServiceOpts},
+        signing::sign_delegate,
+    },
+    sh_status,
+};
 use foundry_wallets::WalletOpts;
 use reqwest::Method;
 use serde_json::{Value, json};

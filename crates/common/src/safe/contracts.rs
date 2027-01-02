@@ -4,16 +4,15 @@
 use alloy_primitives::{Address, address};
 use alloy_sol_types::sol;
 
-pub(super) const SAFE_V1_4_1: Address = address!("41675C099F32341bf84BFc5382aF534df5C7461a");
-pub(super) const SAFE_L2_V1_4_1: Address = address!("29fcB43b46531BcA003ddC8FCB67FFE91900C762");
-pub(super) const SAFE_PROXY_FACTORY_V1_4_1: Address =
-    address!("4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67");
-pub(super) const COMPATIBILITY_FALLBACK_HANDLER_V1_4_1: Address =
+pub const SAFE_V1_4_1: Address = address!("41675C099F32341bf84BFc5382aF534df5C7461a");
+pub const SAFE_L2_V1_4_1: Address = address!("29fcB43b46531BcA003ddC8FCB67FFE91900C762");
+pub const SAFE_PROXY_FACTORY_V1_4_1: Address = address!("4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67");
+pub const COMPATIBILITY_FALLBACK_HANDLER_V1_4_1: Address =
     address!("fd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99");
-pub(super) const SIMULATE_TX_ACCESSOR_V1_4_1: Address =
+pub const SIMULATE_TX_ACCESSOR_V1_4_1: Address =
     address!("3d4BA2E0884aa488718476ca2FB8Efc291A46199");
-pub(super) const SENTINEL_OWNER: Address = Address::with_last_byte(1);
-pub(super) const PREDETERMINED_SALT_NONCE: &str =
+pub const SENTINEL_OWNER: Address = Address::with_last_byte(1);
+pub const PREDETERMINED_SALT_NONCE: &str =
     "0xb1073742015cbcf5a3a4d9d1ae33ecf619439710b89475f92e2abd2117e90f90";
 
 sol! {
