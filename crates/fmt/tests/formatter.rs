@@ -6697,3 +6697,47 @@ fn directives_are_not_wrapped() {
         assert_eq!(formatted, if line_length < 49 { expected.as_str() } else { source });
     }
 }
+
+#[test]
+fn comments_moved_into_blocks_do_not_swallow_disabled_code() {
+    let source = r#"contract C {
+    function f() external {
+        try a.b()
+        /* a */ /* b */ // forgefmt: disable-next-item
+        { c( 1 ); } catch
+        /* a */ /* b */ // forgefmt: disable-next-item
+        { d( 1 ); }
+        try a.b()
+        /* a */ /* b */ /* c */ // forgefmt: disable-next-item
+        {
+            c( 1 );
+        } catch {}
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        try a.b() {
+            /* a */ /* b */ // forgefmt: disable-next-item
+            c( 1 );
+        } catch {
+            /* a */ /* b */ // forgefmt: disable-next-item
+            d( 1 );
+        }
+        try a.b() {
+            /* a */ /* b */ /* c */ // forgefmt: disable-next-item
+            c( 1 );
+        } catch {}
+    }
+}
+"#;
+    assert_formatted(source, expected);
+    assert_formatted(expected, expected);
+
+    for line_length in 40..=120 {
+        for wrap_comments in [false, true] {
+            let config = FormatterConfig { line_length, wrap_comments, ..Default::default() };
+            assert_eq!(format(source, Path::new("test.sol"), Arc::new(config)), expected);
+        }
+    }
+}

@@ -1659,6 +1659,14 @@ impl<'sess> State<'sess, '_> {
         self.ind
     }
 
+    /// Moves the cursor over the space behind a comment that ends at `hi`, unless code behind the
+    /// comment was printed before it.
+    fn skip_space_behind_comment(&mut self, hi: BytePos) {
+        if self.cursor.pos == hi {
+            self.cursor.advance(1);
+        }
+    }
+
     fn print_comment(&mut self, mut cmnt: Comment, mut config: CommentConfig) {
         // A directive that disables only some lines of the comment must not move them, so the
         // comment is copied as a whole.
@@ -1667,7 +1675,8 @@ impl<'sess> State<'sess, '_> {
             && (!self.cursor.enabled && self.cursor.pos == cmnt.pos()
                 || self.is_glued_on_disabled_line(cmnt.pos())
                 || self.print_disabled_source_before(cmnt.pos()));
-        self.cursor.advance_to(cmnt.span.hi(), true);
+        let cmnt_hi = cmnt.span.hi();
+        self.cursor.advance_to(cmnt_hi, true);
 
         let preserve = self.preserve_doc_comment(&cmnt);
         let mut wrap_comments = self.config.wrap_comments && !preserve && !is_directive(&cmnt);
@@ -1785,7 +1794,7 @@ impl<'sess> State<'sess, '_> {
                 if cmnt.kind == ast::CommentKind::Line {
                     // A block doc comment converted to `///` must end its line.
                     config.hardbreak(&mut self.s);
-                    self.cursor.advance(1);
+                    self.skip_space_behind_comment(cmnt_hi);
                 } else if glue && (config.mixed_post_nbsp || !config.mixed_no_break_post) {
                     // A space that never breaks, but is dropped when a later break ends the line.
                     self.s.scan_break(BreakToken {
@@ -1793,21 +1802,21 @@ impl<'sess> State<'sess, '_> {
                         never_break: true,
                         ..Default::default()
                     });
-                    self.cursor.advance(1);
+                    self.skip_space_behind_comment(cmnt_hi);
                 } else if config.mixed_post_nbsp {
                     if config.mixed_post_glued {
                         self.nbsp();
                     } else {
                         config.nbsp_or_space(wrap_comments, &mut self.s);
                     }
-                    self.cursor.advance(1);
+                    self.skip_space_behind_comment(cmnt_hi);
                 } else if !config.mixed_no_break_post {
                     if after_nbsp {
                         self.nbsp();
                     } else {
                         config.space(&mut self.s);
                     }
-                    self.cursor.advance(1);
+                    self.skip_space_behind_comment(cmnt_hi);
                 }
             }
             CommentStyle::Isolated => {
