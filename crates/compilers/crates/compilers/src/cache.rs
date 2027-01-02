@@ -326,10 +326,11 @@ impl<S: CompilerSettings> CompilerCache<S> {
         self.map_entry_paths(|path| strip_prefix_owned(path, base))
     }
 
-    /// Maps the paths of all entries and their native dependencies with `f`.
+    /// Maps the paths of all entries, mocks, and native dependencies with `f`.
     fn map_entry_paths(&mut self, f: impl Fn(PathBuf) -> PathBuf) -> &mut Self {
         self.files =
             mem::take(&mut self.files).into_iter().map(|(path, entry)| (f(path), entry)).collect();
+        self.mocks = mem::take(&mut self.mocks).into_iter().map(&f).collect();
         self.native_dependencies = mem::take(&mut self.native_dependencies)
             .into_iter()
             .map(|(file, mut versions)| {
@@ -371,6 +372,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
             }
             exists
         });
+        self.mocks.retain(|file| file.exists());
         self.native_dependencies.retain(|file, _| file.exists());
     }
 
@@ -2208,8 +2210,9 @@ mod tests {
         let new_root = PathBuf::from("new-root");
         let importer = old_root.join("test/Importer.t.sol");
         let dependency = old_root.join("src/Dependency.sol");
+        let external_mock = std::env::temp_dir().join("external/Mock.sol");
         let mut cache = CompilerCache::<SolcSettings> {
-            mocks: HashSet::from([importer.clone()]),
+            mocks: HashSet::from([importer.clone(), external_mock.clone()]),
             native_dependencies: [(
                 importer,
                 context(NativeDependencyState::Known(BTreeSet::from([dependency]))),
@@ -2220,7 +2223,10 @@ mod tests {
         };
 
         cache.strip_entries_prefix(&old_root);
-        assert_eq!(cache.mocks, HashSet::from([old_root.join("test/Importer.t.sol")]));
+        assert_eq!(
+            cache.mocks,
+            HashSet::from([PathBuf::from("test/Importer.t.sol"), external_mock.clone()])
+        );
         assert_eq!(
             cache.native_dependencies,
             [(
@@ -2234,7 +2240,10 @@ mod tests {
         );
 
         cache.join_entries(&new_root);
-        assert_eq!(cache.mocks, HashSet::from([old_root.join("test/Importer.t.sol")]));
+        assert_eq!(
+            cache.mocks,
+            HashSet::from([new_root.join("test/Importer.t.sol"), external_mock])
+        );
         assert_eq!(
             cache.native_dependencies,
             [(
@@ -2246,6 +2255,21 @@ mod tests {
             .into_iter()
             .collect()
         );
+    }
+
+    #[test]
+    fn remove_missing_files_prunes_mocks() {
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("Existing.sol");
+        let missing = temp.path().join("Missing.sol");
+        fs::write(&existing, "contract Existing {}").unwrap();
+        let mut cache = CompilerCache::<SolcSettings> {
+            mocks: HashSet::from([existing.clone(), missing]),
+            ..Default::default()
+        };
+
+        cache.remove_missing_files();
+        assert_eq!(cache.mocks, HashSet::from([existing]));
     }
 
     #[test]
