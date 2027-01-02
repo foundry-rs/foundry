@@ -3,7 +3,7 @@ use alloy_primitives::{Address, B256, U256, hex, hex::FromHex, keccak256};
 use clap::{Args, Parser, Subcommand};
 use eyre::{Result, WrapErr};
 use foundry_cli::{
-    json::print_scalar,
+    json::{print_json_success, print_scalar},
     opts::BuildOpts,
     utils::{LoadConfig, find_contract_artifacts, parse_constructor_args},
 };
@@ -198,7 +198,7 @@ impl Create2Args {
         if let Some(salt) = salt {
             let salt = B256::from_hex(salt)?;
             let address = deployer.create2(salt, init_code_hash);
-            sh_println!("{address}\t{salt}")?;
+            print_record(address, salt, false)?;
             return Ok((address, salt));
         }
 
@@ -297,14 +297,25 @@ impl Create2Args {
         sh_status!("Successfully found contract address in {:?}", timer.elapsed())?;
         sh_status!("Address: {address}")?;
         sh_status!("Salt: {salt} ({})", Into::<U256>::into(salt))?;
-        // The machine-readable stdout record duplicates the prose above when stdout is an
-        // interactive terminal.
-        if !shell::is_out_tty() {
-            sh_println!("{address}\t{salt}")?;
-        }
+        print_record(address, salt, true)?;
 
         Ok((address, salt))
     }
+}
+
+/// Prints the stdout record for `address` and `salt`: a JSON envelope in JSON mode, otherwise
+/// `address\tsalt`, which is skipped on an interactive terminal when `prose_shown` already printed
+/// the same values.
+fn print_record(address: Address, salt: B256, prose_shown: bool) -> Result<()> {
+    if shell::is_json() {
+        print_json_success(serde_json::json!({
+            "address": address.to_checksum(None),
+            "salt": salt,
+        }))?;
+    } else if !(prose_shown && shell::is_out_tty()) {
+        sh_println!("{address}\t{salt}")?;
+    }
+    Ok(())
 }
 
 fn get_regex_hex_string(s: String) -> Result<String> {
