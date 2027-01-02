@@ -31,6 +31,7 @@ impl<'ast> State<'_, 'ast> {
     pub(crate) fn print_source_unit(&mut self, source_unit: &'ast ast::SourceUnit<'ast>) {
         self.has_crlf = self.file.src.contains('\r');
         self.record_expr_int_types(source_unit);
+        self.record_breaking_gaps(source_unit);
 
         let mut items = source_unit.items.iter().peekable();
         let mut is_first = true;
@@ -1753,11 +1754,14 @@ impl<'ast> State<'_, 'ast> {
             ast::ExprKind::Call(call_expr, call_args) => {
                 let cache = self.call_with_opts_and_args;
                 let chained_named_call_cache = self.chained_named_call;
+                // Comments before the parentheses are printed inside of them.
+                let args_span = expr.span.with_lo(call_expr.span.hi());
+                let has_comments = self.has_comments_between_elements(args_span, call_args.exprs());
                 // Keep calls within a chained callee inline when they fit, so a multiline named
                 // argument list does not force an earlier break inside the callee.
                 let keep_inline = chained_named_call_cache
                     .is_some_and(|call| call.keep_inline && call.callee.contains(expr.span))
-                    && !self.has_comments_between_elements(call_args.span, call_args.exprs());
+                    && !has_comments;
                 self.call_with_opts_and_args = is_call_with_opts_and_args(&expr.kind);
                 let named_args_size = if call_args.is_empty() {
                     4 + usize::from(self.config.bracket_spacing)
@@ -1798,7 +1802,7 @@ impl<'ast> State<'_, 'ast> {
                     call_expr,
                     MemberOrCallArgs::CallArgs(
                         self.estimate_call_args_size(call_args.span),
-                        self.has_comments_between_elements(call_args.span, call_args.exprs()),
+                        has_comments,
                     ),
                     |s| {
                         let callee_suffix_can_break = callee_has_breakable_comment
@@ -2314,7 +2318,7 @@ impl<'ast> State<'_, 'ast> {
             let callee_fits_line = self.space_left() > callee_size + 1;
             let total_fits_line = self.space_left() > expr_size + member_or_args.size() + 2;
             let no_cmnt_or_mixed =
-                self.peek_comment_before(child_expr.span.hi()).is_none_or(|c| !self.breaks_line(c));
+                !self.has_comment_before_with(child_expr.span.hi(), |cmnt| self.breaks_line(cmnt));
 
             // If call with options, add an extra box to prioritize breaking the call args.
             if self.call_with_opts_and_args {

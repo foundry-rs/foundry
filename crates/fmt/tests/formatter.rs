@@ -6912,3 +6912,84 @@ fn moved_comments_are_measured_where_they_go() {
         assert_eof(&formatted);
     }
 }
+
+#[test]
+fn chains_with_comments_beside_arguments_are_indented() {
+    let source = r#"contract C {
+    function f() external {
+        someValue = someObject.first(/* a */ a).second(b).third;
+        someValue = someObject.first(a, /* b */ b).second(c).third;
+        someValue = someObject.first(a /* a */, b).third;
+        someValue = someObject.first(otherFunction(/* a */ a)).third;
+        someValue = someObject.first[/* i */ 0].second(/* a */ a).third;
+        someValue = someObject.first({/* a */ a: 1}).second(b).third;
+        someValue = someObject.first /* v */ {value: 1}(a).third;
+        someObject.first.second.third /* a */ (a);
+        payable(/* a */ a).first(b).second(c);
+        someValue = [a, b /* b */].first(c).second;
+        return someObject.first(/* a */ a).third;
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        someValue = someObject.first( /* a */
+                a
+            )
+            .second(b)
+            .third;
+        someValue = someObject.first(
+                a,
+                /* b */
+                b
+            )
+            .second(c)
+            .third;
+        someValue = someObject.first(
+                a /* a */,
+                b
+            )
+            .third;
+        someValue = someObject.first(
+                otherFunction( /* a */
+                    a
+                )
+            )
+            .third;
+        someValue = someObject.first[/* i */ 0]
+            .second( /* a */
+                a
+            )
+            .third;
+        someValue = someObject.first({ /* a */
+            a: 1
+        }).second(b)
+            .third;
+        someValue = someObject.first{ /* v */
+                value: 1
+            }(a)
+            .third;
+        someObject.first.second
+            .third( /* a */
+                a
+            );
+        payable( /* a */
+                a
+            )
+            .first(b)
+            .second(c);
+        someValue = [
+                a,
+                b /* b */
+            ]
+            .first(c)
+            .second;
+        return someObject.first( /* a */
+                a
+            )
+            .third;
+    }
+}
+"#;
+    assert_formatted(source, expected);
+}

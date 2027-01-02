@@ -128,6 +128,8 @@ pub(super) struct State<'sess, 'ast> {
     /// Start of each type in an expression, with the width that the printed spelling of its
     /// integer types adds, in source order.
     expr_int_types: Vec<(BytePos, isize)>,
+    /// Gaps in lists with comments that break the list, in source order.
+    breaking_gaps: Vec<Span>,
 
     // FORMATTING CONTEXT:
     // Whether the source file uses CRLF (`\r\n`) line endings.
@@ -248,6 +250,65 @@ impl<'ast> Visit<'ast> for ExprIntTypes<'_, '_, '_> {
     }
 }
 
+/// Collects the gaps in lists with comments that break the list, which are those beside the
+/// arguments of calls and behind the last item of arrays.
+struct BreakingGaps<'a, 'sess, 'ast> {
+    state: &'a State<'sess, 'ast>,
+    gaps: Vec<Span>,
+}
+
+impl BreakingGaps<'_, '_, '_> {
+    /// Visits the gaps before, between and behind the items.
+    fn visit_list(&mut self, list: Span, items: impl Iterator<Item = Span>) {
+        let mut visit_gap = |gap: Span| {
+            if self.state.snippet(gap).is_some_and(|gap| gap.contains('/')) {
+                self.gaps.push(gap);
+            }
+        };
+        let mut rest = list;
+        for item in items {
+            visit_gap(rest.with_hi(item.lo()));
+            rest = rest.with_lo(item.hi());
+        }
+        // A list without items does not break at its comments.
+        if rest != list {
+            visit_gap(rest);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for BreakingGaps<'_, '_, '_> {
+    type BreakValue = Never;
+
+    fn visit_expr(&mut self, expr: &'ast ast::Expr<'ast>) -> ControlFlow<Self::BreakValue> {
+        // Comments before the brackets are printed inside of them.
+        let list = |callee: &ast::Expr<'_>| expr.span.with_lo(callee.span.hi());
+        let named_arg = |arg: &ast::NamedArg<'_>| arg.name.span.to(arg.value.span);
+        match &expr.kind {
+            ast::ExprKind::Call(callee, args) => match &args.kind {
+                ast::CallArgsKind::Unnamed(args) => {
+                    self.visit_list(list(callee), args.iter().map(|arg| arg.span));
+                }
+                ast::CallArgsKind::Named(args) => {
+                    self.visit_list(list(callee), args.iter().map(named_arg));
+                }
+            },
+            ast::ExprKind::CallOptions(callee, args) => {
+                self.visit_list(list(callee), args.iter().map(named_arg));
+            }
+            ast::ExprKind::Payable(args) => {
+                self.visit_list(expr.span, args.exprs().map(|arg| arg.span));
+            }
+            // Only comments behind the last item break an array.
+            ast::ExprKind::Array(items) if let Some(last) = items.last() => {
+                self.visit_list(expr.span.with_lo(last.span.lo()), std::iter::once(last.span));
+            }
+            _ => (),
+        }
+        self.walk_expr(expr)
+    }
+}
+
 /// Generic methods
 impl<'sess> State<'sess, '_> {
     pub(super) fn new(
@@ -271,6 +332,7 @@ impl<'sess> State<'sess, '_> {
             directive_doc_groups,
             copied: None,
             expr_int_types: Vec::new(),
+            breaking_gaps: Vec::new(),
             has_crlf: false,
             contract: None,
             single_line_stmt: None,
@@ -1116,6 +1178,16 @@ impl<'sess> State<'sess, '_> {
         let mut types = visitor.types;
         types.sort_unstable_by_key(|&(pos, _)| pos);
         self.expr_int_types = types;
+    }
+
+    /// Records where comments break the list they are in. `breaks_line` gets no parsed expression,
+    /// so it looks them up by their position.
+    fn record_breaking_gaps<'ast>(&mut self, source_unit: &'ast ast::SourceUnit<'ast>) {
+        let mut visitor = BreakingGaps { state: self, gaps: Vec::new() };
+        let _ = visitor.visit_source_unit(source_unit);
+        let mut gaps = visitor.gaps;
+        gaps.sort_unstable_by_key(|gap| gap.lo());
+        self.breaking_gaps = gaps;
     }
 
     fn estimate_type_size(&self, ty: &ast::Type<'_>) -> usize {
@@ -2039,13 +2111,16 @@ impl<'sess> State<'sess, '_> {
     }
 
     /// Returns whether the line breaks at the comment, as no code follows it on its line, it has
-    /// several lines or it follows the last item of a list, which breaks the list.
+    /// several lines, or it is beside the arguments of a call or behind the last item of another
+    /// list, which breaks the list.
     fn breaks_line(&self, cmnt: &Comment) -> bool {
         // `docs_style = "line"` keeps a doc comment beside code on its line.
         let has_several_lines = cmnt.lines.len() > 1
             && (self.config.docs_style != DocCommentStyle::Line
                 || !self.same_source_line(cmnt.span.lo(), cmnt.span.hi()));
-        if cmnt.style.ends_line() || has_several_lines {
+        let next_gap = self.breaking_gaps.partition_point(|gap| gap.hi() <= cmnt.pos());
+        let is_in_gap = self.breaking_gaps.get(next_gap).is_some_and(|gap| gap.contains(cmnt.span));
+        if cmnt.style.ends_line() || has_several_lines || is_in_gap {
             return true;
         }
         // Skip the other block comments beside this one.
