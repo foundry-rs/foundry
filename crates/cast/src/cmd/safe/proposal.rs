@@ -1,10 +1,4 @@
-use super::{
-    SafeOperation, SafeRpcOpts,
-    contracts::ISafe,
-    rpc_provider,
-    service::{SafeServiceOpts, SafeTransaction},
-    signing::sign_safe_hash,
-};
+use super::{SafeRpcOpts, rpc_provider};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_signer::Signer;
 use clap::Args;
@@ -13,7 +7,15 @@ use foundry_cli::{
     json::print_scalar,
     utils::{parse_ether_value, parse_uint},
 };
-use foundry_common::abi::{encode_function_args, get_func};
+use foundry_common::{
+    abi::{encode_function_args, get_func},
+    safe::{
+        SafeOperation,
+        contracts::ISafe,
+        service::{SafeServiceOpts, SafeTransaction},
+        signing::sign_safe_hash,
+    },
+};
 use foundry_wallets::WalletOpts;
 use reqwest::Method;
 use serde_json::json;

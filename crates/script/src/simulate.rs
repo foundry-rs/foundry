@@ -971,6 +971,7 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
             recovery_generation: None,
             reverted: vec![],
             awaiting_owners: vec![],
+            safe_proposal: None,
         };
         Ok(sequence)
     }

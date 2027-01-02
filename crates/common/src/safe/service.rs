@@ -4,7 +4,6 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::{SolStruct, eip712_domain};
 use clap::Args;
 use eyre::{Context, Result, ensure};
-use foundry_common::{sh_status, sh_warn};
 use reqwest::{Client, Method, Url, header};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -20,7 +19,7 @@ pub struct SafeServiceOpts {
     /// Safe Transaction Service URL. Inferred from the RPC chain ID when omitted.
     /// The `/api` suffix is optional.
     #[arg(long, env = "SAFE_TRANSACTION_SERVICE_URL")]
-    pub(super) service_url: Option<Url>,
+    pub service_url: Option<Url>,
 
     /// Safe Transaction Service API key.
     #[arg(long, env = "SAFE_API_KEY")]
@@ -29,39 +28,39 @@ pub struct SafeServiceOpts {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct SafeTransaction {
-    pub(super) safe: Address,
-    pub(super) to: Address,
+pub struct SafeTransaction {
+    pub safe: Address,
+    pub to: Address,
     #[serde(deserialize_with = "deserialize_number_string")]
-    pub(super) value: String,
+    pub value: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub(super) data: Bytes,
-    pub(super) operation: u8,
+    pub data: Bytes,
+    pub operation: u8,
     #[serde(deserialize_with = "deserialize_number_string")]
-    pub(super) safe_tx_gas: String,
+    pub safe_tx_gas: String,
     #[serde(deserialize_with = "deserialize_number_string")]
-    pub(super) base_gas: String,
+    pub base_gas: String,
     #[serde(deserialize_with = "deserialize_number_string")]
-    pub(super) gas_price: String,
+    pub gas_price: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub(super) gas_token: Address,
+    pub gas_token: Address,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub(super) refund_receiver: Address,
+    pub refund_receiver: Address,
     #[serde(deserialize_with = "deserialize_number_string")]
-    pub(super) nonce: String,
+    pub nonce: String,
     #[serde(alias = "contractTransactionHash")]
-    pub(super) safe_tx_hash: B256,
+    pub safe_tx_hash: B256,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub(super) confirmations: Vec<SafeConfirmation>,
+    pub confirmations: Vec<SafeConfirmation>,
     #[serde(default)]
-    pub(super) is_executed: bool,
+    pub is_executed: bool,
     #[serde(default)]
-    pub(super) transaction_hash: Option<B256>,
+    pub transaction_hash: Option<B256>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct SafeConfirmation {
+pub struct SafeConfirmation {
     owner: Address,
     #[serde(default)]
     signature: Option<Bytes>,
@@ -69,7 +68,7 @@ pub(super) struct SafeConfirmation {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct SafeDelegate {
+pub struct SafeDelegate {
     safe: Option<Address>,
     delegate: Address,
     delegator: Address,
@@ -77,10 +76,10 @@ pub(super) struct SafeDelegate {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct SafeDelegatesResponse {
+pub struct SafeDelegatesResponse {
     #[serde(default)]
-    pub(super) next: Option<String>,
-    pub(super) results: Vec<SafeDelegate>,
+    pub next: Option<String>,
+    pub results: Vec<SafeDelegate>,
 }
 
 impl SafeTransaction {
@@ -105,7 +104,7 @@ impl SafeTransaction {
     }
 
     /// Computes a standard Safe transaction hash locally and checks that the contract agrees.
-    pub(super) async fn calculate_hash<P>(&self, provider: &P, chain_id: u64) -> Result<B256>
+    pub async fn calculate_hash<P>(&self, provider: &P, chain_id: u64) -> Result<B256>
     where
         P: alloy_provider::Provider<Ethereum>,
     {
@@ -161,7 +160,7 @@ impl SafeTransaction {
 
     /// Checks that this transaction belongs to `expected_safe` and matches its stated hash, and
     /// returns it parsed.
-    pub(super) async fn verify_hash<P>(
+    pub async fn verify_hash<P>(
         &self,
         expected_safe: Address,
         provider: &P,
@@ -186,7 +185,7 @@ impl SafeTransaction {
         Ok(transaction)
     }
 
-    pub(super) fn proposal_body(
+    pub fn proposal_body(
         &self,
         sender: Address,
         signature: String,
@@ -213,7 +212,7 @@ impl SafeTransaction {
         body
     }
 
-    pub(super) fn packed_signatures(&self) -> Result<Bytes> {
+    pub fn packed_signatures(&self) -> Result<Bytes> {
         let mut confirmations = self.confirmations.iter().collect::<Vec<_>>();
         confirmations.sort_unstable_by_key(|confirmation| confirmation.owner);
         let static_len = confirmations.len() * SAFE_SIGNATURE_LENGTH;
@@ -295,7 +294,7 @@ impl SafeTransaction {
         Ok(signatures.into())
     }
 
-    pub(super) fn show_transaction_summary(&self, chain_id: u64) -> Result<()> {
+    pub fn show_transaction_summary(&self, chain_id: u64) -> Result<()> {
         let operation = if self.operation == 0 { "CALL" } else { "DELEGATECALL" };
         sh_status!("Safe transaction: {}", self.safe_tx_hash)?;
         sh_status!("  Chain ID:        {chain_id}")?;
@@ -315,7 +314,11 @@ impl SafeTransaction {
 }
 
 impl SafeServiceOpts {
-    pub(super) fn endpoint(&self, chain_id: u64, path: &str) -> Result<Url> {
+    pub const fn new(service_url: Option<Url>, api_key: Option<String>) -> Self {
+        Self { service_url, api_key }
+    }
+
+    pub fn endpoint(&self, chain_id: u64, path: &str) -> Result<Url> {
         let mut url = match &self.service_url {
             Some(url) => url.clone(),
             None => default_service_url(chain_id)?,
@@ -332,7 +335,7 @@ impl SafeServiceOpts {
         Ok(url)
     }
 
-    pub(super) fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
+    pub fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
         let request = Client::new()
             .request(method, url)
             .header(header::ACCEPT, "application/json")
@@ -349,7 +352,7 @@ impl SafeServiceOpts {
         Ok(text)
     }
 
-    pub(super) async fn response<T: DeserializeOwned>(
+    pub async fn response<T: DeserializeOwned>(
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T> {
@@ -357,11 +360,11 @@ impl SafeServiceOpts {
             .wrap_err("invalid Transaction Service response")
     }
 
-    pub(super) async fn empty_response(&self, request: reqwest::RequestBuilder) -> Result<()> {
+    pub async fn empty_response(&self, request: reqwest::RequestBuilder) -> Result<()> {
         self.send(request).await.map(drop)
     }
 
-    pub(super) async fn get_transaction(
+    pub async fn get_transaction(
         &self,
         chain_id: u64,
         api_version: &str,
@@ -377,7 +380,7 @@ impl SafeServiceOpts {
         Ok(transaction)
     }
 
-    pub(super) async fn next_nonce(
+    pub async fn next_nonce(
         &self,
         chain_id: u64,
         safe: Address,
@@ -435,8 +438,9 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-fn default_service_url(chain_id: u64) -> Result<Url> {
-    let short_name = match chain_id {
+/// Returns the EIP-3770 short name used by the Safe Transaction Service and Safe UI.
+pub const fn chain_short_name(chain_id: u64) -> Option<&'static str> {
+    Some(match chain_id {
         1 => "eth",
         10 => "oeth",
         56 => "bnb",
@@ -466,10 +470,23 @@ fn default_service_url(chain_id: u64) -> Result<Url> {
         534352 => "scr",
         11155111 => "sep",
         1313161554 => "aurora",
-        _ => eyre::bail!(
-            "no known Safe Transaction Service for chain ID {chain_id}; pass --service-url"
-        ),
-    };
+        _ => return None,
+    })
+}
+
+/// Returns the Safe web UI link for a proposed transaction when the chain has a known short name.
+pub fn safe_app_url(chain_id: u64, safe: Address, safe_tx_hash: B256) -> Option<String> {
+    let short_name = chain_short_name(chain_id)?;
+    let checksum = safe.to_checksum(None);
+    Some(format!(
+        "https://app.safe.global/transactions/tx?safe={short_name}:{checksum}&id=multisig_{checksum}_{safe_tx_hash}"
+    ))
+}
+
+fn default_service_url(chain_id: u64) -> Result<Url> {
+    let short_name = chain_short_name(chain_id).ok_or_else(|| {
+        eyre::eyre!("no known Safe Transaction Service for chain ID {chain_id}; pass --service-url")
+    })?;
     format!("https://api.safe.global/tx-service/{short_name}")
         .parse()
         .wrap_err("invalid built-in Safe Transaction Service URL")
@@ -537,6 +554,19 @@ mod tests {
                 "https://api.safe.global/tx-service/tempo-moderato/api/v2/delegates/"
             );
         }
+    }
+
+    #[test]
+    fn builds_safe_app_urls_for_known_chains() {
+        let safe = Address::repeat_byte(0x11);
+        let hash = B256::repeat_byte(0xab);
+        assert_eq!(
+            safe_app_url(1, safe, hash).as_deref(),
+            Some(
+                "https://app.safe.global/transactions/tx?safe=eth:0x1111111111111111111111111111111111111111&id=multisig_0x1111111111111111111111111111111111111111_0xabababababababababababababababababababababababababababababababab"
+            )
+        );
+        assert_eq!(safe_app_url(31337, safe, hash), None);
     }
 
     #[test]

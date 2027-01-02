@@ -6401,6 +6401,7 @@ version = "1.11.1"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
+ "alloy-contract",
  "alloy-dyn-abi",
  "alloy-eips",
  "alloy-json-abi",

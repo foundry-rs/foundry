@@ -2,23 +2,24 @@ use alloy_dyn_abi::TypedData;
 use alloy_primitives::{Address, B256, Signature, hex};
 use alloy_signer::Signer;
 use eyre::Result;
-use foundry_cli::utils::now;
 use foundry_wallets::WalletSigner;
 use serde_json::json;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DELEGATE_TOTP_PERIOD_SECS: u64 = 60 * 60;
 
-pub(super) async fn sign_delegate(
+pub async fn sign_delegate(
     signer: &WalletSigner,
     delegate: Address,
     chain_id: u64,
 ) -> Result<String> {
-    let totp = now().as_secs() / DELEGATE_TOTP_PERIOD_SECS;
+    let totp = SystemTime::now().duration_since(UNIX_EPOCH).expect("time went backwards").as_secs()
+        / DELEGATE_TOTP_PERIOD_SECS;
     let typed_data = delegate_typed_data(delegate, chain_id, totp)?;
     sign_delegate_typed_data(signer, &typed_data, matches!(signer, WalletSigner::Trezor(_))).await
 }
 
-pub(super) async fn sign_safe_hash(signer: &WalletSigner, safe_tx_hash: B256) -> Result<String> {
+pub async fn sign_safe_hash(signer: &WalletSigner, safe_tx_hash: B256) -> Result<String> {
     let signature = signer.sign_message(safe_tx_hash.as_slice()).await?;
     Ok(normalize_signature(&signature, true))
 }

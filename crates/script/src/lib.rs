@@ -95,6 +95,7 @@ mod providers;
 mod receipts;
 mod recovery;
 mod runner;
+mod safe;
 mod sequence;
 mod session;
 mod simulate;
@@ -372,6 +373,9 @@ pub struct ScriptArgs {
 
     #[command(flatten)]
     pub retry: RetryArgs,
+
+    #[command(flatten)]
+    pub safe: safe::SafeScriptOpts,
 }
 
 impl ScriptArgs {
@@ -461,9 +465,17 @@ impl ScriptArgs {
             }
         }
 
-        // An explicit configurable account is the sender of a bare `vm.startBroadcast()`, as
-        // `--sender` would make it; its owner keys must not broadcast in its place.
-        if let Some(account) = args.tempo.configurable.account
+        // When proposing to a Safe, default the broadcast sender to the Safe so a bare
+        // `vm.startBroadcast()` simulates calls from the Safe rather than the proposer wallet.
+        if let Some(safe) = args.safe.safe
+            && !args.resume
+        {
+            if let Some(sender) = args.evm.sender {
+                eyre::ensure!(sender == safe, "--sender {sender} conflicts with --safe {safe}");
+            }
+            evm_opts.sender = safe;
+            script_wallets.inner.lock().provided_sender = Some(safe);
+        } else if let Some(account) = args.tempo.configurable.account
             && !args.resume
         {
             if let Some(sender) = args.evm.sender {
@@ -586,6 +598,15 @@ impl ScriptArgs {
             eyre::bail!("--tempo.session/TEMPO_SESSION_ID cannot be combined with --unlocked");
         }
 
+        if self.safe.safe.is_some() {
+            if self.has_tempo_session()? {
+                eyre::bail!("--tempo.session/TEMPO_SESSION_ID cannot be combined with --safe");
+            }
+            if self.tempo.configurable.account.is_some() {
+                eyre::bail!("--tempo.configurable-account cannot be combined with --safe");
+            }
+        }
+
         // Box each branch's future to keep its large async state off `run_script`'s future;
         // otherwise `run_command` trips `clippy::large_stack_frames` by a small margin.
         match evm_opts.networks.execution_network() {
@@ -602,6 +623,9 @@ impl ScriptArgs {
                     else {
                         return Ok(());
                     };
+                    if bundled.args.safe.safe.is_some() {
+                        return bundled.propose_safe().await;
+                    }
                     // batch mode owns its own pending recovery inside broadcast_batch(); running
                     // the generic wait_for_pending() first would race with that and could
                     // double-process an already-confirmed batch hash.
@@ -831,6 +855,9 @@ impl ScriptArgs {
     }
 
     async fn broadcast_bundle<FEN: FoundryEvmNetwork>(bundled: BundledState<FEN>) -> Result<()> {
+        if bundled.args.safe.safe.is_some() {
+            return bundled.propose_safe().await;
+        }
         let broadcasted = bundled.wait_for_pending().await?.broadcast().await?;
         broadcasted.print_deployed_contracts()?;
 

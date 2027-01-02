@@ -32,6 +32,7 @@ pub mod namespaced_storage;
 mod preprocessor;
 pub mod provider;
 pub mod retry;
+pub mod safe;
 pub mod selectors;
 pub mod serde_helpers;
 pub mod slot_identifier;

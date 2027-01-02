@@ -1,24 +1,22 @@
 use alloy_network::Ethereum;
 use alloy_provider::Provider;
-use clap::{Args, Parser, ValueEnum};
+use clap::{Args, Parser};
 use eyre::{Result, ensure};
 use foundry_cli::{
     opts::{ChainValueParser, RpcOpts},
     utils::LoadConfig,
 };
 use foundry_common::provider::{ProviderBuilder, RetryProvider};
+pub use foundry_common::safe::SafeOperation;
 use foundry_config::{
     Chain,
     figment::{Figment, providers::Serialized},
 };
 
-mod contracts;
 mod delegates;
 mod deploy;
 mod execute;
 mod proposal;
-mod service;
-mod signing;
 mod simulate;
 mod transaction;
 
@@ -59,14 +57,6 @@ pub enum SafeSubcommand {
 
     /// Execute a confirmed Safe transaction onchain.
     Execute(execute::ExecuteArgs),
-}
-
-#[derive(Clone, Copy, Debug, Default, ValueEnum)]
-#[repr(u8)]
-pub enum SafeOperation {
-    #[default]
-    Call = 0,
-    DelegateCall = 1,
 }
 
 impl SafeSubcommand {
