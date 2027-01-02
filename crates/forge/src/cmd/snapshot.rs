@@ -23,7 +23,7 @@ use yansi::Paint;
 /// `Test:testDeposit() (gas: 58804)`
 pub static RE_BASIC_SNAPSHOT_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?P<file>.*):(?P<sig>(\w+)\s*\((.*?)\))\s*\((",
+        r"(?P<file>.*):(?P<sig>([\w$]+)\s*\((.*?)\))\s*\((",
         r"(gas:)?\s*(?P<gas>\d+)",
         r"|(runs:\s*(?P<runs>\d+),\s*μ:\s*(?P<avg>\d+),\s*~:\s*(?P<med>\d+))",
         r"|(runs:\s*(?P<invruns>\d+),\s*calls:\s*(?P<calls>\d+),\s*reverts:\s*(?P<reverts>\d+))",
