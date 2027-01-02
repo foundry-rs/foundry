@@ -47,6 +47,21 @@ class CompareBenchmarkThresholdsTests(unittest.TestCase):
         self.assertEqual(warning.returncode, 0)
         self.assertIn("Warning", warning.stdout)
 
+    def test_float_means_at_inclusive_thresholds(self):
+        result = self.run_compare(
+            {"build": 0.1, "test": 0.2, "fuzz": 0.003},
+            {"build": {"mean": 0.102}, "test": 0.21, "fuzz": 0.00285},
+            {"build": self.rule(1, 2), "test": self.rule(5, 10), "fuzz": self.rule(5, 10)},
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("+2.00% ❌ Regression", result.stdout)
+        self.assertIn("+5.00% ⚠️ Warning", result.stdout)
+        self.assertIn("-5.00% ✅ Improvement", result.stdout)
+
+        # The displayed percentage rounds up, but the actual change is below 2%.
+        below = self.run_compare({"build": 0.1}, {"build": 0.101999}, {"build": self.rule(1, 2)})
+        self.assertEqual(below.returncode, 0)
+
     def test_regression_alerts_only_when_runs_do_not_overlap(self):
         rules = {"key": self.rule(1, 2)}
         stable = {"key": {"mean": 100, "times": [96, 98, 100, 102, 104]}}
