@@ -1834,9 +1834,19 @@ impl SmtLibSubprocessSolver {
     }
 
     /// Returns whether the query is false under both values of the condition of its first `Ite`,
-    /// as when it compares words from both arms of one merged branch.
+    /// as when it compares words from both arms of one merged branch. An `Ite` that a constraint
+    /// compares with zero comes last, as it rarely decides another constraint.
     fn refuted_by_ite_split(&mut self, cx: &mut SymCx, smt_constraints: &[SymBoolExpr]) -> bool {
-        let Some(condition) = smt_constraints.iter().find_map(|constraint| {
+        let (zero_checks, others) = smt_constraints.iter().partition::<Vec<_>, _>(|constraint| {
+            let check = match constraint.kind() {
+                SymBoolExprKind::Not(check) => check,
+                _ => constraint,
+            };
+            check
+                .zero_check_operand()
+                .is_some_and(|word| matches!(word.kind(), SymExprKind::Ite(..)))
+        });
+        let Some(condition) = others.into_iter().chain(zero_checks).find_map(|constraint| {
             constraint
                 .visit_exprs(&mut |word| match word.kind() {
                     SymExprKind::Ite(condition, _, _) => ControlFlow::Break(condition.clone()),

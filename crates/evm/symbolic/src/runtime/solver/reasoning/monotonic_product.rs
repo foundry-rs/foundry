@@ -845,6 +845,9 @@ fn product_less_than_negation(
     Some((left_a, left_b, right_a, right_b))
 }
 
+/// Returns whether the facts assert that each factor on the left is below a different one on the
+/// right, whose product cannot wrap. The right factors are then nonzero, so the right product is
+/// strictly larger, also if a left factor is zero.
 fn product_less_than_known(
     left_a: &SymExpr,
     left_b: &SymExpr,
@@ -855,11 +858,8 @@ fn product_less_than_known(
 ) -> bool {
     [(right_a, right_b), (right_b, right_a)].into_iter().any(|(right_a, right_b)| {
         [(left_a, left_b), (left_b, left_a)].into_iter().any(|(left_a, left_b)| {
-            facts.is_positive(left_a)
-                && facts.is_positive(left_b)
-                && facts.less_than.contains(&(left_a, right_a))
+            facts.less_than.contains(&(left_a, right_a))
                 && facts.less_than.contains(&(left_b, right_b))
-                && bounds.mul_cannot_overflow_256(left_a, left_b)
                 && bounds.mul_cannot_overflow_256(right_a, right_b)
         })
     })
