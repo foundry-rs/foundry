@@ -488,6 +488,20 @@ Error: odd number of digits: 1
 }
 
 #[casttest]
+fn concat_hex_multiline_stdin(cmd: _) {
+    cmd.arg("concat-hex").stdin("0x00\n0x01\n").assert_success().stdout_eq("0x0001\n");
+}
+
+#[casttest]
+fn concat_hex_rejects_invalid_second_line(cmd: _) {
+    cmd.arg("concat-hex")
+        .stdin("0x01\nzz\n")
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq("Error: invalid hex data: 01zz\n");
+}
+
+#[casttest]
 fn to_uint256(cmd: _) {
     cmd.cast_fuse()
         .args(["to-uint256", "100"])
