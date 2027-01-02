@@ -671,9 +671,12 @@ impl SymbolicExecutor {
         {
             return Ok(false);
         }
-        // Summaries that emit logs fall back when `vm.expectEmit` is active so log-matching forks
-        // run through `handle_log` directly.
-        if summary.emits_logs && !child.expected_emits.is_empty() {
+        // Summaries that emit logs fall back when `vm.expectEmit` or a `vm.recordLogs` filter is
+        // active so log-matching forks run through the `LOG` opcode and `handle_log` directly.
+        if summary.emits_logs
+            && (!child.expected_emits.is_empty()
+                || child.recorded_logs_filter != Default::default())
+        {
             return Ok(false);
         }
         // Fall back to inline execution whenever the callee or any transitive dependency has an
@@ -1470,7 +1473,7 @@ impl SymbolicExecutor {
             if let Some(trace) = &mut state.summary_trace {
                 trace.logs.push(sym_log);
             } else {
-                state.record_log(sym_log);
+                state.record_log(&mut self.cx, sym_log)?;
             }
         }
         Ok(())

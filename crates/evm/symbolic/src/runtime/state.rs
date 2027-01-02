@@ -5084,7 +5084,7 @@ pub(crate) struct CallFrame {
     /// Chronological `(pc, snapshot)` entries recorded at `JUMPDEST`s while scanning for enclosing
     /// loops (for `loopInvariant` or CHC loop proving). Empty on normal paths without loop
     /// annotations.
-    pub(crate) loop_header_snapshots: Vec<(usize, Box<PathState>)>,
+    pub(crate) loop_header_snapshots: Vec<(usize, Arc<PathState>)>,
     /// Whether the next contract that this call to the CREATE2 deployer creates gets cheatcode
     /// access.
     pub(crate) shares_access: bool,

@@ -1294,3 +1294,83 @@ contract SymbolicCseStorageHookTest {
     assert_eq!(res["symbolic"]["status"], "fail_counterexample", "{res}");
     assert_eq!(res["symbolic"]["replay"]["status"], "confirmed", "{res}");
 }
+
+// Whether a `vm.recordLogs` filter accepts a summarized log may depend on a symbolic topic, so
+// summaries that emit logs must fall back to inline execution, which forks on it.
+#[forgetest_init]
+fn symbolic_cse_record_logs_filter_falls_back(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCseRecordLogsFilter.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+interface RecordLogsVm {
+    struct Log {
+        bytes32[] topics;
+        bytes data;
+        address emitter;
+    }
+
+    function recordLogs(address[] calldata emitters, bytes32[] calldata selectors) external;
+    function getRecordedLogs() external returns (Log[] memory);
+}
+
+contract AnonymousEmitter {
+    event Anonymous(bytes32 indexed topic) anonymous;
+
+    function log(bytes32 topic) external {
+        emit Anonymous(topic);
+    }
+}
+
+contract SymbolicCseRecordLogsFilterTest {
+    RecordLogsVm constant logsVm =
+        RecordLogsVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    bytes32 constant SELECTED = keccak256("selected");
+
+    AnonymousEmitter emitter;
+
+    function setUp() public {
+        emitter = new AnonymousEmitter();
+    }
+
+    function check_symbolic_topics(bytes32 a, bytes32 b) external {
+        // Warm up the summary cache on two unfiltered calls.
+        emitter.log(a);
+        emitter.log(a);
+
+        bytes32[] memory selectors = new bytes32[](1);
+        selectors[0] = SELECTED;
+        logsVm.recordLogs(new address[](0), selectors);
+        emitter.log(a);
+        emitter.log(b);
+        uint256 expected = (a == SELECTED ? 1 : 0) + (b == SELECTED ? 1 : 0);
+        assert(logsVm.getRecordedLogs().length == expected);
+    }
+}
+"#,
+    );
+
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-unbounded",
+            "--symbolic-cse",
+            "--json",
+            "--match-contract",
+            "SymbolicCseRecordLogsFilterTest$",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let res = json_test_result(&out, "check_symbolic_topics(bytes32,bytes32)");
+    assert_eq!(res["symbolic"]["status"], "pass", "{res}");
+    assert!(
+        res["symbolic"]["solver"]["stats"]["summary_hits"].as_u64().unwrap_or(0) >= 1,
+        "expected a summary cache hit on the unfiltered calls: {res}"
+    );
+}

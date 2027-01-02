@@ -1014,3 +1014,145 @@ contract SymbolicChcSload {
     assert_eq!(res["symbolic"]["status"], "fail_counterexample", "{res}");
     assert_eq!(res["symbolic"]["replay"]["status"], "confirmed", "{res}");
 }
+
+// Looking ahead past the exit of a loop must not record the header that a second call of the same
+// helper reaches: proving the first call from there skips every state in which its loop ran, so a
+// wrong assertion on its result passes.
+#[forgetest_init]
+fn symbolic_loop_invariant_helper_called_twice_not_false_pass(prj: _, cmd: _) {
+    add_loop_vm_helper(&prj);
+    prj.add_test(
+        "SymbolicLoopHelperTwice.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+import {LoopVmBase} from "../src/LoopVm.sol";
+
+contract SymbolicLoopHelperTwice is LoopVmBase {
+    function count(uint256 n, uint256 step) internal pure returns (uint256 x) {
+        for (uint256 i = 0; i < n; i++) {
+            loopVm.loopInvariant(x % 2 == 0);
+            unchecked {
+                x += step;
+            }
+        }
+    }
+
+    function check_first_result_not_false_pass(uint256 n, uint256 k) external pure {
+        uint256 first = count(n, 2);
+        count(k, 4);
+        assert(first == 0);
+    }
+}
+"#,
+    );
+
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-unbounded",
+            "--json",
+            "--match-contract",
+            "SymbolicLoopHelperTwice$",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let res = json_test_result(&out, "check_first_result_not_false_pass(uint256,uint256)");
+    assert_eq!(res["symbolic"]["status"], "incomplete", "{res}");
+}
+
+// The same for automatic CHC loop proving, which needs neither a flag nor an annotation. The
+// assertion fails for `n = 4500` with `add`.
+#[forgetest_init]
+fn symbolic_chc_helper_called_twice_not_false_pass(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicChcHelperTwice.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+contract SymbolicChcHelperTwice {
+    function count(uint256 n, uint256 step, bool add) internal pure returns (uint256 x) {
+        for (uint256 i = 0; i < n; i++) {
+            if (add) {
+                unchecked {
+                    x += step;
+                }
+            }
+        }
+    }
+
+    function check_first_result_not_false_pass(uint256 n, uint256 k, bool add) external pure {
+        uint256 first = count(n, 2, add);
+        count(k, 4, add);
+        assert(first != 9000);
+    }
+}
+"#,
+    );
+
+    let out = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicChcHelperTwice$"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let res = json_test_result(&out, "check_first_result_not_false_pass(uint256,uint256,bool)");
+    assert_eq!(res["symbolic"]["status"], "incomplete", "{res}");
+}
+
+// A recursive helper keeps growing the abstract stack of the static loop scan, which must still
+// give up quickly.
+#[forgetest_init]
+fn symbolic_chc_recursive_helper_stays_bounded(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicChcRecursion.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.20;
+
+contract SymbolicChcRecursion {
+    function total(uint256 depth, uint256 n) internal pure returns (uint256 x) {
+        for (uint256 i = 0; i < n; i++) {
+            unchecked {
+                x += 2;
+            }
+        }
+        if (depth > 0) {
+            unchecked {
+                x += total(depth - 1, n);
+            }
+        }
+    }
+
+    function check_recursion(uint256 n) external pure {
+        assert(total(1, n) != 9000);
+    }
+}
+"#,
+    );
+
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-max-paths",
+            "32",
+            "--json",
+            "--match-contract",
+            "SymbolicChcRecursion$",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let res = json_test_result(&out, "check_recursion(uint256)");
+    assert_eq!(res["symbolic"]["status"], "incomplete", "{res}");
+}

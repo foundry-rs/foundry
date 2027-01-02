@@ -30,7 +30,8 @@ const MAX_LOOP_CFG_STATES: usize = 4096;
 /// Maximum number of joined abstract states visited while proving a branch exits a loop.
 const MAX_EXIT_ANALYSIS_STATES: usize = 2048;
 
-/// Maximum number of joined worklist pops while proving a branch exits a loop.
+/// Maximum number of joined worklist pops while proving which branches exit a loop, over all
+/// branches of one loop scan.
 const MAX_EXIT_ANALYSIS_STEPS: usize = 8192;
 
 /// Maximum number of distinct jump destinations tracked per stack slot during exit analysis.
@@ -402,7 +403,7 @@ impl SymbolicExecutor {
         } else if snapshots.len() >= MAX_HEADER_SNAPSHOTS {
             snapshots.remove(0);
         }
-        snapshots.push((jumpdest_pc, Box::new(snapshot)));
+        snapshots.push((jumpdest_pc, Arc::new(snapshot)));
     }
 
     /// Returns whether `code` contains the 4-byte selector of `loopInvariant(bool)`.
@@ -671,6 +672,7 @@ impl SymbolicExecutor {
         start_pc: usize,
         start_stack: &[AbstractSlot],
         forbidden_headers: &HashSet<(usize, usize)>,
+        steps: &mut usize,
     ) -> ExitReachability {
         type ExitKey = (usize, usize, Vec<u64>);
 
@@ -733,11 +735,10 @@ impl SymbolicExecutor {
             return ExitReachability::MayReturnOrDynamic;
         }
 
-        let mut steps = 0usize;
         while let Some(key) = queue.pop_front() {
             in_queue.remove(&key);
-            steps += 1;
-            if steps > MAX_EXIT_ANALYSIS_STEPS {
+            *steps += 1;
+            if *steps > MAX_EXIT_ANALYSIS_STEPS {
                 return ExitReachability::MayReturnOrDynamic;
             }
 
@@ -946,8 +947,10 @@ impl SymbolicExecutor {
         pending.push_back(0usize);
 
         let mut returning_stacks = Vec::<Vec<AbstractSlot>>::new();
+        let mut exit_steps = 0;
 
         while let Some(current) = pending.pop_front() {
+            self.check_timeout()?;
             if states.len() > MAX_LOOP_CFG_STATES {
                 return Ok(None);
             }
@@ -1185,6 +1188,7 @@ impl SymbolicExecutor {
                         next_pc,
                         &stack,
                         forbidden_headers,
+                        &mut exit_steps,
                     )
                 } else {
                     ExitReachability::MayReturnOrDynamic
