@@ -6,7 +6,7 @@ use crate::{
     owner_approvals::{self, OfflineOwners},
     progress::ScriptProgress,
     receipts::{format_fees_paid, is_mined_receipt_for},
-    recovery::{AttemptKind, DelegatedStatus, SignedPayload},
+    recovery::{AttemptKind, DelegatedStatus, RESUME_SEQUENCE_HINT, SignedPayload},
     sequence::{
         DelegatedResolution, ScriptSequenceKind, completed_transaction_prefix, operation_ordinal,
     },
@@ -1310,9 +1310,10 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     let mut lane_nonces = HashMap::<(Address, U256), u64>::default();
                     let mut reserve_lane_nonce = |index, from, key, nonce| -> Result<()> {
                         let lane = (sequence_chain, from, key, nonce);
-                        if used_lane_nonces.insert(lane, (i, index)).is_some() {
+                        if let Some((previous, _)) = used_lane_nonces.insert(lane, (i, index)) {
+                            let hint = if previous == i { "" } else { RESUME_SEQUENCE_HINT };
                             bail!(
-                                "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses"
+                                "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses{hint}"
                             );
                         }
                         Ok(())

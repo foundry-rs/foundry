@@ -9211,7 +9211,7 @@ async fn tempo_script_rejects_confirmed_hash_on_same_node(prj: _, cmd: _) {
         .args(["--network", "tempo", "--rpc-url", &url, "--broadcast"]);
     cmd.assert_failure().stderr_eq(str![[r#"
 ...
-Error: chain 31337 (sequence #2): transaction [..] already belongs to another operation on chain 31337
+Error: chain 31337 (sequence #2): transaction [..] already belongs to another operation on chain 31337. Check that the RPCs report distinct node instance IDs
 
 "#]]);
 }
@@ -9225,9 +9225,12 @@ async fn tempo_script_reserves_dropped_lane_nonce_across_forks(prj: _, cmd: _) {
     let drop_tx = move |_: &Value, result: Value| {
         if !api.anvil_get_auto_mine().unwrap() {
             let hash = result.as_str().unwrap().parse().unwrap();
-            futures::executor::block_on(async {
+            let drop_and_mine = async {
                 assert_eq!(api.anvil_drop_transaction(hash).await.unwrap(), Some(hash));
                 api.anvil_set_auto_mine(true).await.unwrap();
+            };
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(drop_and_mine)
             });
         }
         result
@@ -9243,7 +9246,7 @@ async fn tempo_script_reserves_dropped_lane_nonce_across_forks(prj: _, cmd: _) {
     cmd.args(args).args(opts).args(["--rpc-url", &rpc, "--broadcast"]);
     cmd.assert_failure().stderr_eq(str![[r#"
 ...
-Error: chain 31337 (sequence #2): transaction 0 reuses nonce 0 of Tempo nonce key 42 from [..], which an earlier transaction of this script already uses
+Error: chain 31337 (sequence #2): transaction 0 reuses nonce 0 of Tempo nonce key 42 from [..], which an earlier transaction of this script already uses. Once the earlier transaction is confirmed or dropped, rerun with `--multi --resume`
 
 "#]]);
     cmd.forge_fuse().args(args).args(opts).args(["--multi", "--resume"]);

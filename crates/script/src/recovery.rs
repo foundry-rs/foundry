@@ -24,6 +24,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const RECOVERY_VERSION: u32 = 1;
 
+pub(crate) const RESUME_SEQUENCE_HINT: &str =
+    ". Once the earlier transaction is confirmed or dropped, rerun with `--multi --resume`";
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "N::TxEnvelope: Serialize",
@@ -98,7 +101,7 @@ impl SignedPayload {
                 let (a, b) = tokio::try_join!(instance(prior), instance(current))?;
                 if a.is_none() || b.is_none() || a == b {
                     bail!(
-                        "transaction {} already belongs to another operation on chain {}",
+                        "transaction {} already belongs to another operation on chain {}. Check that the RPCs report distinct node instance IDs",
                         self.hash,
                         current.chain
                     );
@@ -414,8 +417,14 @@ where
                 }
             {
                 if replay_hash.is_none() {
+                    let hint =
+                        if attempt.members.first().is_some_and(|op| op.sequence < id.sequence) {
+                            RESUME_SEQUENCE_HINT
+                        } else {
+                            ""
+                        };
                     bail!(
-                        "transaction {} already belongs to another operation on chain {}",
+                        "transaction {} already belongs to another operation on chain {}{hint}",
                         signed.hash,
                         deployment.chain
                     );
@@ -1019,7 +1028,7 @@ where
                             && !self.has_earlier_receipt(previous, sequence, payload.hash)
                         {
                             bail!(
-                                "multiple operations on chain {} share Tempo transaction {} in the recovery snapshot",
+                                "multiple operations on chain {} share Tempo transaction {} in the recovery snapshot. Check each RPC for pending and confirmed transactions. Use `--broadcast --start-fresh` only if it is safe to rerun the entire script",
                                 deployment.chain,
                                 payload.hash
                             );
@@ -1520,7 +1529,9 @@ mod tests {
         let hash = store.persist_signed_payload(0, 0, payload.clone(), true).unwrap();
         assert_eq!(store.persist_signed_payload(0, 0, payload.clone(), true).unwrap(), hash);
         let err = store.persist_signed_payload(1, 0, payload, true).unwrap_err();
-        let msg = format!("transaction {hash} already belongs to another operation on chain 4217");
+        let msg = format!(
+            "transaction {hash} already belongs to another operation on chain 4217. Once the earlier transaction is confirmed or dropped, rerun with `--multi --resume`"
+        );
         assert_eq!(err.to_string(), msg);
         assert!(store.signed_payload(1, 0).is_none());
 
@@ -1533,7 +1544,7 @@ mod tests {
         let lock = RecoveryLock::acquire(&paths).unwrap();
         let err = RecoveryStore::<TempoNetwork>::load(&paths, false, lock).err().unwrap();
         let msg = format!(
-            "multiple operations on chain 4217 share Tempo transaction {hash} in the recovery snapshot"
+            "multiple operations on chain 4217 share Tempo transaction {hash} in the recovery snapshot. Check each RPC for pending and confirmed transactions. Use `--broadcast --start-fresh` only if it is safe to rerun the entire script"
         );
         assert_eq!(err.to_string(), msg);
     }
