@@ -238,11 +238,7 @@ impl TempoOpts {
             || self.expires.is_some()
             || self.nonce_key.is_some()
             || self.lane.is_some()
-            || self.sponsor.is_some()
-            || self.sponsor_signer.is_some()
-            || self.sponsor_sig.is_some()
-            || self.sponsor_url.is_some()
-            || self.print_sponsor_hash
+            || self.is_sponsored()
             || self.key_id.is_some()
             || self.expiring_nonce
             || self.valid_before.is_some()
@@ -317,25 +313,20 @@ impl TempoOpts {
         };
 
         let signer = if let Some(spec) = &self.sponsor_signer {
-            Some(Arc::new(Box::pin(resolve_tempo_signer(spec, TempoSignerRole::Sponsor)).await?))
-        } else {
-            None
-        };
-
-        if let Some(signer) = &signer {
+            let signer = Box::pin(resolve_tempo_signer(spec, TempoSignerRole::Sponsor)).await?;
             let signer_address = signer.address();
-            if signer_address != sponsor {
-                eyre::bail!(
-                    "Tempo sponsor signer address {signer_address} does not match --tempo.sponsor {sponsor}"
-                );
-            }
-        }
-
-        if signer.is_none() && self.sponsor_sig.is_none() {
-            eyre::bail!(
+            eyre::ensure!(
+                signer_address == sponsor,
+                "Tempo sponsor signer address {signer_address} does not match --tempo.sponsor {sponsor}"
+            );
+            Some(Arc::new(signer))
+        } else {
+            eyre::ensure!(
+                self.sponsor_sig.is_some(),
                 "--tempo.sponsor requires either --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
-        }
+            None
+        };
 
         Ok(Some(TempoSponsor::new(sponsor, signer, self.sponsor_sig)))
     }
@@ -370,15 +361,10 @@ impl TempoOpts {
 
         // --tempo.expires sets valid_before relative to now; --tempo.valid-before takes a raw
         // unix timestamp. The two flags are mutually exclusive (enforced by clap).
-        let effective_valid_before = self.expires_at().or(self.valid_before);
-        if let Some(valid_before) = effective_valid_before
-            && let Some(v) = NonZeroU64::new(valid_before)
-        {
+        if let Some(v) = self.expires_at().or(self.valid_before).and_then(NonZeroU64::new) {
             tx.set_valid_before(v);
         }
-        if let Some(valid_after) = self.valid_after
-            && let Some(v) = NonZeroU64::new(valid_after)
-        {
+        if let Some(v) = self.valid_after.and_then(NonZeroU64::new) {
             tx.set_valid_after(v);
         }
 
@@ -423,8 +409,9 @@ fn parse_expires_seconds(s: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::address;
-    use foundry_common::tempo::{BETA_USD_ADDRESS, OUSD_ADDRESS, PATH_USD_ADDRESS};
+    use foundry_common::tempo::{
+        ALPHA_USD_ADDRESS, BETA_USD_ADDRESS, OUSD_ADDRESS, PATH_USD_ADDRESS,
+    };
 
     #[test]
     fn parses_lane_arg() {
@@ -487,31 +474,16 @@ mod tests {
 
     #[test]
     fn parse_fee_token_address_id_and_symbol() {
-        let opts = TempoOpts::try_parse_from([
-            "",
-            "--tempo.fee-token",
-            "0x20C0000000000000000000000000000000000002",
-        ])
-        .unwrap();
-        assert_eq!(opts.fee_token, Some(address!("0x20C0000000000000000000000000000000000002")),);
-
-        // AlphaUSD token ID is 1u64
-        let opts_with_id = TempoOpts::try_parse_from(["", "--tempo.fee-token", "1"]).unwrap();
-        assert_eq!(
-            opts_with_id.fee_token,
-            Some(address!("0x20C0000000000000000000000000000000000001")),
-        );
-
-        let opts_with_symbol =
-            TempoOpts::try_parse_from(["", "--tempo.fee-token", "PathUSD"]).unwrap();
-        assert_eq!(opts_with_symbol.fee_token, Some(PATH_USD_ADDRESS));
-
-        let opts_with_mixed_case_symbol =
-            TempoOpts::try_parse_from(["", "--tempo.fee-token", "bEtAuSd"]).unwrap();
-        assert_eq!(opts_with_mixed_case_symbol.fee_token, Some(BETA_USD_ADDRESS));
-
-        let opts_with_ousd = TempoOpts::try_parse_from(["", "--tempo.fee-token", "OUSD"]).unwrap();
-        assert_eq!(opts_with_ousd.fee_token, Some(OUSD_ADDRESS));
+        for (input, expected) in [
+            ("0x20C0000000000000000000000000000000000002", BETA_USD_ADDRESS),
+            ("1", ALPHA_USD_ADDRESS),
+            ("PathUSD", PATH_USD_ADDRESS),
+            ("bEtAuSd", BETA_USD_ADDRESS),
+            ("OUSD", OUSD_ADDRESS),
+        ] {
+            let opts = TempoOpts::try_parse_from(["", "--tempo.fee-token", input]).unwrap();
+            assert_eq!(opts.fee_token, Some(expected), "{input}");
+        }
 
         let err = TempoOpts::try_parse_from(["", "--tempo.fee-token", "unknownusd"]).unwrap_err();
         let msg = err.to_string();
@@ -590,22 +562,12 @@ mod tests {
 
     #[test]
     fn parse_sponsor_url() {
-        let opts =
-            TempoOpts::try_parse_from(["", "--sponsor-url", "https://sponsor.tempo.xyz/tp_abc123"])
-                .unwrap();
-        assert_eq!(opts.sponsor_url.as_deref(), Some("https://sponsor.tempo.xyz/tp_abc123"));
-        assert!(opts.is_tempo());
-    }
-
-    #[test]
-    fn sponsor_url_alias() {
-        let opts = TempoOpts::try_parse_from([
-            "",
-            "--tempo.sponsor-url",
-            "https://sponsor.tempo.xyz/tp_abc123",
-        ])
-        .unwrap();
-        assert_eq!(opts.sponsor_url.as_deref(), Some("https://sponsor.tempo.xyz/tp_abc123"));
+        let url = "https://sponsor.tempo.xyz/tp_abc123";
+        for flag in ["--sponsor-url", "--tempo.sponsor-url"] {
+            let opts = TempoOpts::try_parse_from(["", flag, url]).unwrap();
+            assert_eq!(opts.sponsor_url.as_deref(), Some(url), "{flag}");
+            assert!(opts.is_tempo(), "{flag}");
+        }
     }
 
     #[test]

@@ -249,14 +249,20 @@ impl RuntimeTransport {
         }
     }
 
+    fn jwt_auth(&self) -> Result<Option<Authorization>, RuntimeTransportError> {
+        let Some(jwt) = &self.jwt else { return Ok(None) };
+        let secret = JwtSecret::from_hex(jwt)
+            .map_err(|e| RuntimeTransportError::InvalidJwt(e.to_string()))?;
+        let token = secret
+            .encode(&Claims::default())
+            .map_err(|e| RuntimeTransportError::InvalidJwt(e.to_string()))?;
+        Ok(Some(Authorization::Bearer(token)))
+    }
+
     fn reqwest_headers(&self) -> Result<reqwest::header::HeaderMap, RuntimeTransportError> {
         let mut headers = reqwest::header::HeaderMap::new();
 
-        // If there's a JWT, add it to the headers if we can decode it.
-        if let Some(jwt) = self.jwt.clone() {
-            let auth =
-                build_auth(jwt).map_err(|e| RuntimeTransportError::InvalidJwt(e.to_string()))?;
-
+        if let Some(auth) = self.jwt_auth()? {
             let mut auth_value: HeaderValue =
                 HeaderValue::from_str(&auth.to_string()).expect("Header should be valid string");
             auth_value.set_sensitive(true);
@@ -279,13 +285,9 @@ impl RuntimeTransport {
             headers.insert(name, value);
         }
 
-        if !headers.contains_key(reqwest::header::USER_AGENT) {
-            headers.insert(
-                reqwest::header::USER_AGENT,
-                HeaderValue::from_str(DEFAULT_USER_AGENT)
-                    .expect("User-Agent should be valid string"),
-            );
-        }
+        headers
+            .entry(reqwest::header::USER_AGENT)
+            .or_insert(HeaderValue::from_static(DEFAULT_USER_AGENT));
 
         // If MPP_API_KEY is set, attach it as x-api-key for gated MPP proxies.
         // Does not override an explicit x-api-key header from the user.
@@ -337,9 +339,7 @@ impl RuntimeTransport {
             client_builder = client_builder.no_proxy();
         }
 
-        client_builder = client_builder.default_headers(headers);
-
-        Ok(client_builder.build()?)
+        Ok(client_builder.default_headers(headers).build()?)
     }
 
     /// Creates a new reqwest client from this transport.
@@ -365,21 +365,14 @@ impl RuntimeTransport {
     /// known MPP service; it only pays challenges when MPP is not disabled.
     /// Otherwise falls back to alloy's plain [`WsConnect`] with zero overhead.
     async fn connect_ws(&self) -> Result<InnerTransport, RuntimeTransportError> {
-        let auth = self
-            .jwt
-            .as_ref()
-            .map(|jwt| build_auth(jwt.clone()))
-            .transpose()
-            .map_err(|e| RuntimeTransportError::InvalidJwt(e.to_string()))?;
+        let auth = self.jwt_auth()?;
 
         let service = if mpp_rpc_alias(&self.url).is_some() {
             let mut ws = lazy_mpp_ws_connect(&self.url, !self.no_mpp);
             if let Some(auth) = auth {
                 ws = ws.with_auth(auth);
             }
-            ws.into_service().await.map_err(|e| {
-                RuntimeTransportError::TransportError(e, redact_url(self.url.as_str()))
-            })?
+            ws.into_service().await
         } else {
             // Longer than the request deadline, so a stalled first connect fails with the timeout
             // that `is_transient_transport_error` recognizes, while reconnects stay bounded.
@@ -388,10 +381,9 @@ impl RuntimeTransport {
             if let Some(auth) = auth {
                 ws = ws.with_auth(auth);
             }
-            ws.into_service().await.map_err(|e| {
-                RuntimeTransportError::TransportError(e, redact_url(self.url.as_str()))
-            })?
-        };
+            ws.into_service().await
+        }
+        .map_err(|e| RuntimeTransportError::TransportError(e, redact_url(self.url.as_str())))?;
 
         Ok(InnerTransport::Ws(service))
     }
@@ -567,8 +559,7 @@ pub fn is_transient_transport_error(error: &TransportError) -> bool {
     // A WebSocket or IPC socket error, also the last one a stopped service hands to the requests
     // it could not send, or the last error a retry layer gave up on. Invalid data, such as a
     // rejected TLS certificate, does not go away on its own.
-    let mut cause: Option<&(dyn StdError + 'static)> = Some(source.as_ref());
-    while let Some(error) = cause {
+    for error in Chain::new(source.as_ref()) {
         if let Some(error) = error.downcast_ref::<io::Error>() {
             return error.kind() != io::ErrorKind::InvalidData;
         }
@@ -579,7 +570,6 @@ pub fn is_transient_transport_error(error: &TransportError) -> bool {
         if let Some(error) = error.downcast_ref::<TransportError>() {
             return is_transient_transport_error(error);
         }
-        cause = error.source();
     }
     false
 }
@@ -643,17 +633,6 @@ impl tower::Service<RequestPacket> for &RuntimeTransport {
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         self.request(req)
     }
-}
-
-fn build_auth(jwt: String) -> eyre::Result<Authorization> {
-    // Decode jwt from hex, then generate claims (iat with current timestamp)
-    let secret = JwtSecret::from_hex(jwt)?;
-    let claims = Claims::default();
-    let token = secret.encode(&claims)?;
-
-    let auth = Authorization::Bearer(token);
-
-    Ok(auth)
 }
 
 #[cfg(windows)]
