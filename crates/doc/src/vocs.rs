@@ -499,16 +499,17 @@ fn try_rewrite_target(
 
 const fn package_json() -> &'static str {
     r#"{
+  "type": "module",
   "scripts": {
     "dev": "vocs dev",
     "build": "vocs build",
     "preview": "vocs preview"
   },
   "dependencies": {
-    "react": "^19",
-    "react-dom": "^19",
-    "vocs": "https://pkg.pr.new/wevm/vocs@next",
-    "waku": "1.0.0-alpha.6"
+    "react": "~19.3.1",
+    "react-dom": "~19.3.1",
+    "vocs": "2.14.1",
+    "waku": "1.0.0-rc.5"
   }
 }
 "#
@@ -623,6 +624,23 @@ End {brace}.
         let out = escape_mdx_outside_code_fences(input);
 
         assert_eq!(out, input.replace("{process.exit(42)}", r"\{process.exit(42)}"));
+    }
+
+    #[test]
+    fn package_json_pins_vocs_and_waku() {
+        let package: serde_json::Value = serde_json::from_str(package_json()).unwrap();
+
+        // `vocs build` only emits a working server bundle for ES module packages.
+        assert_eq!(package["type"], "module");
+        // `vocs` uses unstable `waku` exports, so only an exact pair is known to build. This also
+        // rejects tags and preview URLs, whose content can change at any time.
+        for name in ["vocs", "waku"] {
+            let version = package["dependencies"][name].as_str().unwrap();
+            assert!(
+                version.starts_with(|c: char| c.is_ascii_digit()) && !version.contains(' '),
+                "{name} is not pinned to an exact version: {version}"
+            );
+        }
     }
 
     #[test]

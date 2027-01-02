@@ -142,11 +142,9 @@ impl DocArgs {
                 site = stats.site_elapsed,
             )?;
 
-            // TODO: `--legacy-peer-deps` flag is required waku dependency conflict resolution.
-            // Remove this flag once vocs v2 and waku v1 are released.
             let out_dir = out_dir.display();
             sh_println!(
-                "\nDocumentation written to: {out_dir}\n\nTo preview:\n  cd {out_dir}\n  npm install --legacy-peer-deps\n  npm run dev",
+                "\nDocumentation written to: {out_dir}\n\nTo preview:\n  cd {out_dir}\n  npm install\n  npm run dev",
             )?;
         }
 
