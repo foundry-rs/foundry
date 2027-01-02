@@ -2199,9 +2199,9 @@ impl<'ast> State<'_, 'ast> {
         let print_sub_expr = |this: &mut Self, span_lo, prefix, expr: &'ast ast::Expr<'ast>| {
             match prefix {
                 Some((prefix, prefix_pos)) => {
-                    // A trailing comment places its own space before it, and the space below
-                    // follows the comments, so neither may be doubled here.
-                    if this.peek_comment_before(span_lo).is_some_and(|c| !c.style.is_trailing()) {
+                    // A comment that ends its line places its own space or line break before it,
+                    // and the space below follows the comments, so neither may be doubled here.
+                    if this.peek_comment_before(span_lo).is_some_and(|c| c.style.is_mixed()) {
                         this.space();
                     }
                     this.print_comments(span_lo, CommentConfig::skip_ws().mixed_no_break_post());

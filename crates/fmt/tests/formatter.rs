@@ -6993,3 +6993,22 @@ fn chains_with_comments_beside_arguments_are_indented() {
 "#;
     assert_formatted(source, expected);
 }
+
+#[test]
+fn comments_behind_long_conditions_add_no_blank_line() {
+    let source = r#"contract C {
+    function f() external {
+        uint256 someVariable = someConditionThatFillsTheWholeLine
+            // c
+            ? someResult
+            : otherResult;
+        return someConditionThatFillsTheWholeLineBehindReturn
+            /* c */
+            ? someResult
+            : otherResult;
+    }
+}
+"#;
+    let config = FormatterConfig { line_length: 60, ..Default::default() };
+    assert_formatted_with(config, source, source);
+}
