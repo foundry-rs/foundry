@@ -7038,3 +7038,50 @@ fn comments_before_declarations_add_no_blank_line() {
 "#;
     assert_formatted(source, expected);
 }
+
+#[test]
+fn values_that_break_inside_are_indented_below_a_comment() {
+    let source = r#"contract C {
+    function f() external {
+        someValue = /* a */ (first // b
+            | second);
+        someValue = /* a */ -(first /* b */
+            + second);
+        someValue[1] = /* a */ !(first
+            // b
+            && second);
+        uint256 value = /* a */ (someFunction(first // b
+        ));
+        Some.Thing thing = /* a */ (first
+            // b
+            | second);
+        someValue = /* a */ (first | second);
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        someValue = /* a */
+            (first // b
+                    | second);
+        someValue = /* a */
+            -(first /* b */
+                    + second);
+        someValue[1] = /* a */
+            !(first
+                    // b
+                    && second);
+        uint256 value = /* a */
+            (someFunction(
+                    first // b
+                ));
+        Some.Thing thing = /* a */
+            (first
+                    // b
+                    | second);
+        someValue = /* a */ (first | second);
+    }
+}
+"#;
+    assert_formatted(source, expected);
+}

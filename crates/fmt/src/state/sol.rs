@@ -1243,6 +1243,9 @@ impl<'ast> State<'_, 'ast> {
                     } else {
                         // ' ' + rhs + ';'
                         lhs_size + cmnts_size + rhs_size + 2 > space_left
+                            || self.has_comment_before_with(rhs.span.hi(), |cmnt| {
+                                self.breaks_line(cmnt)
+                            })
                     };
                 if breaks_after_cmnt {
                     self.print_rhs_below_comment(rhs);
