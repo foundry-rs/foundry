@@ -285,6 +285,8 @@ contract SingleCallScript is ScriptBase {
 
     let stdout = output.get_output().stdout_lossy();
     assert!(stdout.contains("Safe proposal submitted"), "stdout: {stdout}");
+    assert_eq!(stdout.matches("Transactions saved to:").count(), 1, "stdout: {stdout}");
+    assert_eq!(stdout.matches("Sensitive values saved to:").count(), 1, "stdout: {stdout}");
 
     // Nothing was sent onchain to Counter.
     let count_data = provider
@@ -384,7 +386,8 @@ contract BatchCallsScript is ScriptBase {
 
     let service = spawn_mock_safe_service(None, None).await;
 
-    cmd.forge_fuse()
+    let output = cmd
+        .forge_fuse()
         .args([
             "script",
             "script/BatchCalls.s.sol:BatchCallsScript",
@@ -407,7 +410,22 @@ contract BatchCallsScript is ScriptBase {
             ANVIL_KEY,
             "--broadcast",
         ])
+        .arg("--json")
         .assert_success();
+
+    let stdout = output.get_output().stdout_lossy();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("invalid JSON line {line:?}: {err}"))
+        })
+        .collect();
+    let saved: Vec<_> = lines.iter().filter(|line| line.get("sensitive").is_some()).collect();
+    assert_eq!(saved.len(), 1, "stdout: {stdout}");
+    let proposals: Vec<_> = lines.iter().filter(|line| line.get("safeTxHash").is_some()).collect();
+    assert_eq!(proposals.len(), 1, "stdout: {stdout}");
 
     // Explicit --safe-nonce skips the GET next_nonce query, so only POST is sent.
     let requests = service.requests.lock().unwrap().clone();
@@ -559,4 +577,73 @@ contract SingleCallScript is ScriptBase {
 
     let stderr = output.get_output().stderr_lossy();
     assert!(stderr.contains("Sender is not an owner or delegate"), "stderr: {stderr}");
+}
+
+#[forgetest]
+async fn script_safe_ignores_safe_env_without_safe(prj: _, cmd: _) {
+    prj.add_source("Contracts.sol", CONTRACTS_SOL);
+    prj.add_script(
+        "Normal.s.sol",
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+import {Counter, ScriptBase} from "../src/Contracts.sol";
+
+contract NormalScript is ScriptBase {
+    function run() external {
+        vm.startBroadcast();
+        new Counter();
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let sender = handle.dev_wallets().next().unwrap().address();
+    let service = spawn_mock_safe_service(None, None).await;
+
+    let cases: [&[(&str, &str)]; 3] = [
+        &[("SAFE_API_KEY", SAFE_API_KEY)],
+        &[("SAFE_TRANSACTION_SERVICE_URL", service.endpoint.as_str())],
+        &[
+            ("SAFE_API_KEY", SAFE_API_KEY),
+            ("SAFE_TRANSACTION_SERVICE_URL", service.endpoint.as_str()),
+        ],
+    ];
+    for case in cases {
+        for (key, value) in case {
+            cmd.env(key, value);
+        }
+        cmd.args([
+            "script",
+            "script/Normal.s.sol:NormalScript",
+            "--rpc-url",
+            &handle.http_endpoint(),
+            "--private-key",
+            ANVIL_KEY,
+            "--broadcast",
+        ])
+        .assert_success();
+        cmd.forge_fuse();
+        cmd.unset_env("SAFE_API_KEY");
+        cmd.unset_env("SAFE_TRANSACTION_SERVICE_URL");
+    }
+
+    // Normal scripts still send their transactions onchain and don't contact the Safe service.
+    assert_eq!(handle.http_provider().get_transaction_count(sender).await.unwrap(), 3);
+    assert!(service.requests.lock().unwrap().is_empty());
+    let sequence = latest_broadcast_sequence(prj.root(), "Normal.s.sol");
+    assert_eq!(sequence.receipts.len(), 1);
+    assert!(sequence.safe_proposal.is_none());
+}
+
+#[forgetest]
+fn script_safe_help_hides_api_key(cmd: _) {
+    cmd.env("SAFE_API_KEY", SAFE_API_KEY);
+    cmd.env("SAFE_TRANSACTION_SERVICE_URL", "http://127.0.0.1:1");
+    let output = cmd.args(["script", "--help"]).assert_success();
+    let stdout = output.get_output().stdout_lossy();
+    assert!(stdout.contains("SAFE_API_KEY"), "stdout: {stdout}");
+    assert!(!stdout.contains(SAFE_API_KEY), "help output leaked the Safe API key");
+    assert!(!output.get_output().stderr_lossy().contains(SAFE_API_KEY));
 }

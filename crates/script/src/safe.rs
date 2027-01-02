@@ -49,11 +49,11 @@ pub struct SafeScriptOpts {
 
     /// Safe Transaction Service URL. Inferred from the RPC chain ID when omitted.
     /// The `/api` suffix is optional.
-    #[arg(long, env = "SAFE_TRANSACTION_SERVICE_URL", value_name = "URL", requires = "safe")]
+    #[arg(long, env = "SAFE_TRANSACTION_SERVICE_URL", value_name = "URL")]
     pub safe_service_url: Option<Url>,
 
     /// Safe Transaction Service API key.
-    #[arg(long, env = "SAFE_API_KEY", value_name = "KEY", requires = "safe")]
+    #[arg(long, env = "SAFE_API_KEY", value_name = "KEY", hide_env_values = true)]
     pub safe_api_key: Option<String>,
 
     /// Safe nonce. Defaults to the next queued Transaction Service nonce.
@@ -312,7 +312,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                 data: transaction.data.clone(),
             });
         }
-        self.sequence.save(false, true)?;
+        // The sequence prints the save status and writes the timestamped files when dropped.
+        self.sequence.save(true, false)?;
 
         if shell::is_json() {
             print_json(&SafeProposalJson {
