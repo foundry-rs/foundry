@@ -5,9 +5,7 @@ use eyre::{Result, WrapErr};
 use forge_verify::sourcify::SOURCIFY_URL;
 use foundry_block_explorers::{
     Client,
-    contract::{
-        ContractCreationData, ContractMetadata, Metadata, SourceCodeEntry, SourceCodeMetadata,
-    },
+    contract::{ContractCreationData, ContractMetadata, Metadata, SourceCodeMetadata},
     errors::EtherscanError,
     source_tree::SourceTree,
 };
@@ -30,7 +28,7 @@ use path_slash::PathExt;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs::read_dir,
     path::{Path, PathBuf},
     time::Duration,
@@ -855,98 +853,64 @@ impl SourcifyClient {
 }
 
 /// Sourcify API response for contract files.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant)]
 enum SourcifyContractResponse {
     Success(SourcifyContractData),
     Error(SourcifyErrorResponse),
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+// Even unused fields participate in untagged response matching.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+#[allow(dead_code)]
 struct SourcifyContractData {
-    #[serde(default)]
     sources: Option<BTreeMap<String, SourcifySourceFile>>,
-    #[serde(default)]
     abi: Option<serde_json::Value>,
-    #[serde(default)]
     compilation: Option<SourcifyCompilation>,
-    #[serde(default)]
-    #[allow(dead_code)]
     creation_code: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
     deployed_bytecode: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
     runtime_bytecode: Option<String>,
-    #[serde(default)]
     deployment: Option<SourcifyDeployment>,
-    // Additional fields that may be present in the response
-    #[serde(default)]
-    #[allow(dead_code)]
     match_id: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
     creation_match: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
     runtime_match: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
     verified_at: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
     r#match: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
     chain_id: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
     address: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize)]
 struct SourcifySourceFile {
     #[serde(default)]
     content: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct SourcifyCompilation {
-    #[serde(default)]
     compiler_version: String,
-    #[serde(default)]
     name: String,
-    #[serde(default)]
-    compiler_settings: Option<serde_json::Value>,
+    compiler_settings: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct SourcifyDeployment {
-    #[serde(default)]
     transaction_hash: Option<String>,
-    #[serde(default)]
     deployer: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct SourcifyErrorResponse {
-    #[serde(default)]
     custom_code: String,
-    #[serde(default)]
     message: String,
-    #[serde(default)]
     #[allow(dead_code)]
     error_id: String,
-    // Error responses should not have sources field
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // Error responses should not have a sources field.
     #[allow(dead_code)]
     sources: Option<()>,
 }
@@ -1015,77 +979,39 @@ impl ExplorerClient for SourcifyClient {
             EtherscanError::Unknown("Sourcify response missing sources field".to_string())
         })?;
 
-        // Convert sources map to SourceCodeMetadata::Sources format
-        let sources: HashMap<String, SourceCodeEntry> = sources_map
-            .into_iter()
-            .map(|(path, source_file)| (path, SourceCodeEntry { content: source_file.content }))
-            .collect();
-
-        let source_code = SourceCodeMetadata::Sources(sources);
-
-        let contract_name = data
-            .compilation
-            .as_ref()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "Contract".to_string());
-
-        let compiler_version =
-            data.compilation.as_ref().map(|c| c.compiler_version.clone()).unwrap_or_default();
-
-        let abi = data.abi.map(|a| a.to_string()).unwrap_or_default();
+        let source_code = SourceCodeMetadata::Sources(
+            sources_map.into_iter().map(|(path, file)| (path, file.content.into())).collect(),
+        );
 
         // Cache creation data for later use in contract_creation_data
-        let tx_hash = data
-            .deployment
-            .as_ref()
-            .and_then(|d| d.transaction_hash.as_ref())
-            .and_then(|h| h.parse().ok())
-            .unwrap_or(TxHash::ZERO);
-        let creator = data
-            .deployment
-            .as_ref()
-            .and_then(|d| d.deployer.as_ref())
-            .and_then(|a| a.parse().ok())
-            .unwrap_or(Address::ZERO);
+        let deployment = data.deployment.unwrap_or_default();
         let creation_data = ContractCreationData {
             contract_address: address,
-            contract_creator: creator,
-            transaction_hash: tx_hash,
+            contract_creator: deployment.deployer.and_then(|a| a.parse().ok()).unwrap_or_default(),
+            transaction_hash: deployment
+                .transaction_hash
+                .and_then(|h| h.parse().ok())
+                .unwrap_or_default(),
         };
         if let Ok(mut cache) = self.cached_creation_data.lock() {
             *cache = Some(creation_data);
         }
 
-        // Extract compiler_settings from compilation if available
-        let constructor_arguments = Bytes::default();
-        let optimization_used = data
-            .compilation
-            .as_ref()
-            .and_then(|c| c.compiler_settings.as_ref())
-            .and_then(|s| s.get("optimizer"))
-            .and_then(|o| o.get("enabled"))
-            .and_then(|e| e.as_bool())
-            .map(|b| if b { 1 } else { 0 })
-            .unwrap_or(0);
-
-        let runs = data
-            .compilation
-            .as_ref()
-            .and_then(|c| c.compiler_settings.as_ref())
-            .and_then(|s| s.get("optimizer"))
-            .and_then(|o| o.get("runs"))
-            .and_then(|r| r.as_u64())
-            .unwrap_or(0);
+        let compilation = data.compilation.unwrap_or_else(|| SourcifyCompilation {
+            name: "Contract".to_owned(),
+            ..Default::default()
+        });
+        let optimizer = &compilation.compiler_settings["optimizer"];
 
         Ok(ContractMetadata {
             items: vec![Metadata {
                 source_code,
-                abi,
-                contract_name,
-                compiler_version,
-                optimization_used,
-                runs,
-                constructor_arguments,
+                abi: data.abi.map(|a| a.to_string()).unwrap_or_default(),
+                contract_name: compilation.name,
+                compiler_version: compilation.compiler_version,
+                optimization_used: optimizer["enabled"].as_bool().unwrap_or_default().into(),
+                runs: optimizer["runs"].as_u64().unwrap_or_default(),
+                constructor_arguments: Bytes::default(),
                 evm_version: String::new(),
                 library: String::new(),
                 license_type: String::new(),
@@ -1130,6 +1056,7 @@ mod tests {
     use alloy_primitives::{address, hex};
     use foundry_compilers::CompilerContract;
     use foundry_test_utils::rpc::next_etherscan_api_key;
+    use std::collections::HashMap;
 
     #[expect(clippy::disallowed_macros)]
     fn assert_successful_compilation(root: &PathBuf) -> ProjectCompileOutput {

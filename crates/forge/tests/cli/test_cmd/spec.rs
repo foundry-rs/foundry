@@ -632,124 +632,36 @@ contract MonadForkHardforkTest {
    "#,
     );
 
-    let (_api, before) = anvil::spawn(
-        anvil::NodeConfig::test()
-            .with_chain_id(Some(143u64))
-            .with_genesis_timestamp(Some(monad_nine_activation - 1)),
-    )
-    .await;
-    cmd.args([
-        "test",
-        "--network",
-        "monad",
-        "--fork-url",
-        &before.http_endpoint(),
-        "--chain-id",
-        "1",
-        "--mt",
-        "test_monad_eight",
-    ])
-    .assert_success();
-
-    let (_api, after) = anvil::spawn(
-        anvil::NodeConfig::test()
-            .with_chain_id(Some(143u64))
-            .with_genesis_timestamp(Some(monad_nine_activation)),
-    )
-    .await;
-    cmd.forge_fuse()
-        .args([
-            "test",
-            "--network",
-            "monad",
-            "--fork-url",
-            &after.http_endpoint(),
-            "--chain-id",
-            "1",
-            "--mt",
-            "test_monad_nine",
-        ])
-        .assert_success();
-
-    let (_api, before) = anvil::spawn(
-        anvil::NodeConfig::test()
-            .with_chain_id(Some(143u64))
-            .with_genesis_timestamp(Some(mainnet_activation - 1)),
-    )
-    .await;
-    cmd.forge_fuse()
-        .args([
-            "test",
-            "--network",
-            "monad",
-            "--fork-url",
-            &before.http_endpoint(),
-            "--chain-id",
-            "1",
-            "--mt",
-            "test_monad_nine",
-        ])
-        .assert_success();
-
-    let (_api, after) = anvil::spawn(
-        anvil::NodeConfig::test()
-            .with_chain_id(Some(143u64))
-            .with_genesis_timestamp(Some(mainnet_activation)),
-    )
-    .await;
-    cmd.forge_fuse()
-        .args([
-            "test",
-            "--network",
-            "monad",
-            "--fork-url",
-            &after.http_endpoint(),
-            "--chain-id",
-            "1",
-            "--mt",
-            "test_monad_ten",
-        ])
-        .assert_success();
-
-    let (_api, before) = anvil::spawn(
-        anvil::NodeConfig::test()
-            .with_chain_id(Some(10143u64))
-            .with_genesis_timestamp(Some(testnet_activation - 1)),
-    )
-    .await;
-    cmd.forge_fuse()
-        .args([
-            "test",
-            "--network",
-            "monad",
-            "--fork-url",
-            &before.http_endpoint(),
-            "--chain-id",
-            "1",
-            "--mt",
-            "test_monad_nine",
-        ])
-        .assert_success();
-
-    let (_api, after) = anvil::spawn(
-        anvil::NodeConfig::test()
-            .with_chain_id(Some(10143u64))
-            .with_genesis_timestamp(Some(testnet_activation)),
-    )
-    .await;
-    cmd.forge_fuse()
-        .args([
-            "test",
-            "--network",
-            "monad",
-            "--fork-url",
-            &after.http_endpoint(),
-            "--chain-id",
-            "1",
-            "--mt",
-            "test_monad_ten",
-        ])
-        .assert_success();
+    let expected = |test: &str| {
+        format!(
+            r#"...
+Ran 1 test for test/MonadForkHardfork.t.sol:MonadForkHardforkTest
+[PASS] {test}() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#
+        )
+    };
+    for (chain_id, timestamp, test) in [
+        (143u64, monad_nine_activation - 1, "test_monad_eight"),
+        (143, monad_nine_activation, "test_monad_nine"),
+        (143, mainnet_activation - 1, "test_monad_nine"),
+        (143, mainnet_activation, "test_monad_ten"),
+        (10143, testnet_activation - 1, "test_monad_nine"),
+        (10143, testnet_activation, "test_monad_ten"),
+    ] {
+        let (_api, fork) = anvil::spawn(
+            anvil::NodeConfig::test()
+                .with_chain_id(Some(chain_id))
+                .with_genesis_timestamp(Some(timestamp)),
+        )
+        .await;
+        cmd.forge_fuse()
+            .args(["test", "--network", "monad", "--fork-url", &fork.http_endpoint()])
+            .args(["--chain-id", "1", "--mt", test])
+            .assert_success()
+            .stdout_eq(expected(test));
+    }
 
     let (_api, overridden) = anvil::spawn(
         anvil::NodeConfig::test_monad()
@@ -769,13 +681,7 @@ contract MonadForkHardforkTest {
             "test_monad_nine",
         ])
         .assert_success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/MonadForkHardfork.t.sol:MonadForkHardforkTest
-[PASS] test_monad_nine() ([GAS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
+        .stdout_eq(expected("test_monad_nine"));
 }
 
 #[cfg(feature = "monad")]
