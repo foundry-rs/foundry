@@ -60,11 +60,17 @@ impl<N: Network> Backend<N> {
         {
             blob.blob_gasprice = 0;
         }
+        // Execution rejects a gas limit above the EIP-8037 total cap, so lower an explicit one to
+        // it.
+        let gas_limit = match request.gas {
+            Some(gas) => self.enforced_tx_gas_limit_cap(&evm_env).map_or(gas, |cap| gas.min(cap)),
+            None => self.fallback_tx_gas_limit(&evm_env),
+        };
         let fees = CallFees {
             gas_price,
             max_priority_fee_per_gas: max_priority_fee_per_gas.unwrap_or_default(),
             max_fee_per_blob_gas,
-            gas_limit: request.gas.unwrap_or_else(|| self.fallback_tx_gas_limit(&evm_env)),
+            gas_limit,
             chain_id: request.chain_id.unwrap_or(evm_env.cfg_env.chain_id),
         };
         (evm_env, fees)
