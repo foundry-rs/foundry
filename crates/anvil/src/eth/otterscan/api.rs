@@ -12,6 +12,7 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rpc_types::{
     Block, BlockId, BlockNumberOrTag as BlockNumber, BlockTransactions,
     trace::{
+        geth::{CallConfig, GethDebugTracingOptions},
         otterscan::{
             BlockDetails, ContractCreator, InternalOperation, OperationType, OtsBlock,
             OtsBlockTransactions, OtsReceipt, OtsSlimBlock, OtsTransactionReceipt, TraceEntry,
@@ -147,6 +148,24 @@ impl EthApi<FoundryNetwork> {
             && !receipt.inner.as_ref().status()
         {
             return Ok(receipt.out.unwrap_or_default());
+        }
+
+        // Pre-fork receipts have no local `out`; take revert bytes from the fork call trace.
+        if let Some(receipt) = self.backend.transaction_receipt(hash).await?
+            && !receipt.status()
+            && let Some(fork) = self.backend.get_fork()
+        {
+            let frame = fork
+                .debug_trace_transaction(
+                    hash,
+                    GethDebugTracingOptions::call_tracer(CallConfig::default().only_top_call()),
+                )
+                .await?
+                .try_into_call_frame()
+                .map_err(|err| BlockchainError::Internal(err.to_string()))?;
+            if frame.is_revert() {
+                return Ok(frame.output.unwrap_or_default());
+            }
         }
 
         Ok(Bytes::default())
