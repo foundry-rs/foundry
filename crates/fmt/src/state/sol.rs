@@ -4469,7 +4469,7 @@ fn can_break_before_member(expr: &ast::Expr<'_>) -> bool {
 }
 
 /// Returns whether an expression ends with parentheses or brackets that have no inner padding.
-fn ends_with_delimiter(expr_kind: &ast::ExprKind<'_>) -> bool {
+const fn ends_with_delimiter(expr_kind: &ast::ExprKind<'_>) -> bool {
     match expr_kind {
         ast::ExprKind::Call(_, args) => matches!(args.kind, ast::CallArgsKind::Unnamed(..)),
         ast::ExprKind::Index(..) | ast::ExprKind::Tuple(..) => true,
