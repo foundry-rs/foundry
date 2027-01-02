@@ -58,6 +58,28 @@ Error: sender 0x0000000000000000000000000000000000000001 (--from or ETH_FROM) is
 "#]]);
 }
 
+// tests that `cast wallet sign --no-hash` with a local key rejects a message that is not a
+// 32-byte hash with the same error as the other signers
+#[casttest]
+fn wallet_sign_no_hash_rejects_short_hash(cmd: _) {
+    cmd.args([
+        "wallet",
+        "sign",
+        "--no-hash",
+        "--private-key",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "0x1234",
+    ])
+    .assert_failure()
+    .stderr_eq(str![[r#"
+Error: invalid 32-byte hash
+
+Context:
+- invalid string length
+
+"#]]);
+}
+
 // tests that `cast wallet sign -v --json` wraps verbose output in envelope
 #[casttest]
 fn wallet_sign_json_verbose(cmd: _) {
