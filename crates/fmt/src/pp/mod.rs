@@ -288,6 +288,10 @@ impl Printer {
     fn scan_string(&mut self, string: Cow<'static, str>) {
         if self.scan_stack.is_empty() {
             self.print_string(&string);
+            // A copy that ends with a line break still needs a break to indent the next line.
+            if !string.ends_with('\n') {
+                self.last_printed = Some(Token::String(string));
+            }
         } else {
             let len = string.len() as isize;
             self.buf.push(BufEntry { token: Token::String(string), size: len });
@@ -468,7 +472,11 @@ impl Printer {
     fn print_string(&mut self, string: &str) {
         self.print_indent();
         self.out.push_str(string);
-        self.space -= string.len() as isize;
+        // Copied source can span lines, and only its last line shares the current one.
+        self.space = match string.rsplit_once('\n') {
+            Some((_, last)) => self.margin - last.len() as isize,
+            None => self.space - string.len() as isize,
+        };
     }
 
     fn print_indent(&mut self) {

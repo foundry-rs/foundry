@@ -577,12 +577,12 @@ function disabledFirstLineInIfBody(bool a) {
     }
     if (a)
         x  =  1; // forgefmt: disable-line
-    if (a // forgefmt: disable-next-line
-) {
+    if (a) // forgefmt: disable-next-line
+    {
         x = 1;
     }
-    while (a // forgefmt: disable-start
-) {
+    while (a) // forgefmt: disable-start
+    {
         x  =  1;
         // forgefmt: disable-end
     }

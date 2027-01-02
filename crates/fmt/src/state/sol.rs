@@ -641,6 +641,26 @@ impl<'ast> State<'_, 'ast> {
         self.print_parameter_list(parameters, parameters.span, params_format);
         self.end();
 
+        // Like the head of a statement, the rest of the header is copied if a part is disabled.
+        let header_hi = if body.is_some() { body_span.lo() + BytePos(1) } else { body_span.hi() };
+        // The parameters of a modifier without parentheses have no span.
+        let params_hi = name.map_or(BytePos(0), |name| name.span.hi()).max(parameters.span.hi());
+        let rest = Span::new(params_hi, header_hi);
+        let spaces = self.snippet(rest).map_or(0, |s| s.len() - s.trim_start().len());
+        if self
+            .inline_config
+            .is_partially_disabled(rest.with_lo(rest.lo() + BytePos(spaces as u32)))
+        {
+            self.end();
+            if let Some(body) = body {
+                self.copy_head_and_print_block(rest, body, body_span.hi());
+            } else {
+                self.copy_span(rest);
+            }
+            self.print_comment_after_function(body_span);
+            return;
+        }
+
         // Map attributes to their corresponding comments
         let (mut map, attributes, first_attrib_pos) =
             AttributeCommentMapper::new(returns.as_ref(), body_span.lo()).build(self, header);
@@ -724,10 +744,16 @@ impl<'ast> State<'_, 'ast> {
                 ret.span,
                 ListFormat::consistent(), // .with_cmnts_break(false),
             );
+            self.rewind_cursor_to_disabled(ret.span.hi());
         }
 
         // Print fn body
         if let Some(body) = body {
+            self.copied_starts.clear();
+            if self.inline_config.is_partially_disabled(body_span) {
+                self.collect_copied_starts(body);
+            }
+
             if self.handle_span(self.cursor.span(body_span.lo()), false) {
                 // Print spacing if necessary. Updates cursor.
             } else {
@@ -775,10 +801,7 @@ impl<'ast> State<'_, 'ast> {
             }
 
             self.print_block_without_braces(body, body_span.hi(), Some(self.ind));
-            if self.cursor.enabled || self.cursor.pos < body_span.hi() {
-                self.print_word("}");
-                self.cursor.advance_to(body_span.hi(), true);
-            }
+            self.print_closing_brace(body_span.hi());
         } else {
             self.print_comments(body_span.lo(), CommentConfig::skip_ws().mixed_prev_space());
             self.end();
@@ -788,7 +811,10 @@ impl<'ast> State<'_, 'ast> {
             self.neverbreak();
             self.print_word(";");
         }
+        self.print_comment_after_function(body_span);
+    }
 
+    fn print_comment_after_function(&mut self, body_span: Span) {
         if let Some(cmnt) = self.peek_trailing_comment(body_span.hi(), None) {
             if cmnt.is_doc {
                 // trailing doc comments after the fn body are isolated
@@ -1112,6 +1138,32 @@ impl<'ast> State<'_, 'ast> {
             return;
         }
 
+        let eq_pos = initializer.as_ref().map(|init| {
+            let lo = name.map_or(ty.span.hi(), |name| name.span.hi());
+            self.find_uncommented_char(Span::new(lo, init.span.lo()), '=').unwrap()
+        });
+
+        // Like the head of a statement, the source up to the initializer is copied if a part of it
+        // is disabled.
+        if is_var_def
+            && let Some(name) = name
+            && let head = span.with_hi(eq_pos.map_or(name.span.hi(), |pos| pos + BytePos(1)))
+            && self.inline_config.is_partially_disabled(head)
+        {
+            self.copy_span(head);
+            if let Some(init) = initializer {
+                if self.is_on_copied_line(init.span.lo())
+                    && self.print_span_if_disabled(self.cursor.span(init.span.lo()))
+                {
+                    self.print_expr(init);
+                } else {
+                    let space_left = self.space_left();
+                    self.print_assign_rhs(init, 0, space_left, Some(&ty.kind), self.var_init);
+                }
+            }
+            return;
+        }
+
         // NOTE(rusowsky): this is hacky but necessary to properly estimate if we figure out if we
         // have double breaks (which should have double indentation) or not.
         // Alternatively, we could achieve the same behavior with a new box group that supports
@@ -1162,7 +1214,7 @@ impl<'ast> State<'_, 'ast> {
             self.var_init = true;
 
             pre_init_size += 2;
-            self.print_word(" =");
+            self.print_word_at(eq_pos.unwrap(), " =");
             if override_.is_some() {
                 self.end();
             }
@@ -1441,6 +1493,7 @@ impl<'ast> State<'_, 'ast> {
         // Drop blank lines before an expression (not after a comment): they cannot be kept when the
         // enclosing statement is inlined, which is decided ignoring them.
         self.print_comments(span.lo(), CommentConfig::skip_leading_ws(false));
+        self.skip_cr_before_disabled(span);
         if self.handle_span(span, true) {
             return;
         }
@@ -1692,6 +1745,7 @@ impl<'ast> State<'_, 'ast> {
 
         // Handle assignment (`+=`, etc.) vs binary ops (`+`, `*`, etc.).
         let no_trailing_comment = !self.print_trailing_comment(lhs.span.hi(), Some(rhs.span.lo()));
+        let lhs_end = lhs.span.with_lo(lhs.span.hi() - BytePos(1));
         if is_assign {
             if no_trailing_comment && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo()) {
                 self.nbsp();
@@ -1699,6 +1753,12 @@ impl<'ast> State<'_, 'ast> {
             let op = bin_op.kind.to_str();
             self.print_word_at(bin_op.span.lo(), op);
             self.print_word_at(bin_op.span.lo() + BytePos(op.len() as u32), "= ");
+        } else if no_trailing_comment
+            && self.copied.is_some_and(|copied| copied.contains(lhs_end))
+            && self.inline_config.is_disabled(lhs_end.with_hi(rhs.span.lo()))
+        {
+            // The operator continues the disabled line that was copied up to here.
+            self.print_span_cold(self.cursor.span(rhs.span.lo()));
         } else {
             if no_trailing_comment
                 && self
@@ -1709,7 +1769,13 @@ impl<'ast> State<'_, 'ast> {
                     .is_none_or(|cmnt| cmnt.is_mixed())
                 && !self.print_op_trailing_comment(bin_op.span, rhs.span.lo())
             {
-                if !self.config.pow_no_space || !matches!(bin_op.kind, ast::BinOpKind::Pow) {
+                if self.inline_config.is_disabled(lhs_end)
+                    && !self.inline_config.is_disabled(bin_op.span)
+                    && !self.same_source_line(lhs.span.hi(), bin_op.span.lo())
+                {
+                    // Nothing moves onto the disabled line.
+                    self.hardbreak_if_not_bol();
+                } else if !self.config.pow_no_space || !matches!(bin_op.kind, ast::BinOpKind::Pow) {
                     self.space_if_not_bol();
                 } else if !self.is_bol_or_only_ind() && !self.last_token_is_break() {
                     self.zerobreak();
@@ -2127,8 +2193,15 @@ impl<'ast> State<'_, 'ast> {
         let ast::Stmt { span, ref kind, .. } = *stmt;
 
         // Handle disabled statements.
-        if self.handle_span(span, false) {
+        self.print_comments(span.lo(), CommentConfig::default());
+        self.skip_cr_before_disabled(span);
+        if self.handle_span(span, true) {
             self.print_trailing_comment_no_break(stmt.span.hi(), next_pos);
+            return;
+        }
+        if self.is_copied_without_braces(stmt) {
+            self.copy_span(span);
+            self.print_trailing_comment_no_break(span.hi(), next_pos);
             return;
         }
 
@@ -2144,15 +2217,42 @@ impl<'ast> State<'_, 'ast> {
             ast::StmtKind::DeclMulti(vars, init_expr) => {
                 self.print_multi_decl_stmt(span, vars, init_expr)
             }
-            ast::StmtKind::Block(stmts) => self.print_block(stmts, span),
+            ast::StmtKind::Block(block) => {
+                let brace = span.with_hi(span.lo() + BytePos(1));
+                if self.inline_config.is_disabled(brace) {
+                    self.copy_head_and_print_block(brace, block, span.hi());
+                } else {
+                    self.print_block(block, span);
+                }
+            }
             ast::StmtKind::Break => self.word("break"),
             ast::StmtKind::Continue => self.word("continue"),
             ast::StmtKind::DoWhile(body, cond) => {
-                self.print_word_at(span.lo(), "do ");
-                self.print_stmt_as_block(body, cond.span.lo(), false);
-                self.nbsp();
-                let while_pos = self.find_uncommented_char(body.span.between(cond.span), 'w');
-                self.print_if_cond("while", while_pos.unwrap(), cond, cond.span.hi());
+                let while_pos =
+                    self.find_uncommented_char(body.span.between(cond.span), 'w').unwrap();
+                let close_paren =
+                    self.find_uncommented_char(span.with_lo(cond.span.hi()), ')').unwrap();
+                let tail = Span::new(while_pos, close_paren + BytePos(1));
+                let is_tail_disabled = self.inline_config.is_partially_disabled(tail);
+                if !self.print_disabled_head(span.lo(), body) {
+                    self.print_word_at(span.lo(), "do ");
+                    // Comments before `while` move into the body, unless a part of the source from
+                    // the end of the body to the end of the statement is disabled.
+                    let end = span.with_lo(body.span.hi() - BytePos(1));
+                    let body_hi = if self.inline_config.is_partially_disabled(end) {
+                        body.span.hi()
+                    } else {
+                        cond.span.lo()
+                    };
+                    self.print_stmt_as_block(body, body_hi, false);
+                }
+                if is_tail_disabled {
+                    self.print_gap_before_copy(Span::new(body.span.hi(), while_pos));
+                    self.copy_span(tail);
+                } else {
+                    self.print_comments_after_block(body.span.hi(), while_pos);
+                    self.print_if_cond("while", while_pos, cond, cond.span.hi());
+                }
             }
             ast::StmtKind::Emit(path, args) => {
                 self.print_emit_or_revert(span.lo(), "emit", path, args)
@@ -2169,22 +2269,13 @@ impl<'ast> State<'_, 'ast> {
             }
             ast::StmtKind::UncheckedBlock(block) => {
                 let brace_pos = self.find_opening_brace(span).unwrap();
-                if self.peek_comment_before(brace_pos).is_some()
-                    && self.inline_config.is_disabled(Span::new(brace_pos, brace_pos + BytePos(1)))
-                {
-                    // The brace's line is copied from the brace, so its comments go before it.
-                    self.print_word_at(span.lo(), "unchecked");
-                    if !self.print_span_if_disabled(self.cursor.span(brace_pos)) {
-                        self.print_comments(brace_pos, CommentConfig::default());
-                    }
+                let head = span.with_hi(brace_pos + BytePos(1));
+                if self.inline_config.is_partially_disabled(head) {
+                    self.copy_head_and_print_block(head, block, span.hi());
                 } else {
                     self.print_word_at(span.lo(), "unchecked ");
-                }
-                // Copy a disabled block as a whole, or its braces are printed twice.
-                if !self.print_span_if_disabled(span.with_lo(brace_pos)) {
-                    // The block prints its brace from the cursor.
-                    self.print_word_at(brace_pos, "");
-                    self.print_block(block, stmt.span);
+                    self.cursor.advance_to(brace_pos, true);
+                    self.print_block(block, span);
                 }
             }
             ast::StmtKind::While(cond, body) => {
@@ -2195,9 +2286,11 @@ impl<'ast> State<'_, 'ast> {
                 }
 
                 // Print while cond and its statement
-                self.print_if_cond("while", span.lo(), cond, body.span.lo());
-                self.nbsp();
-                self.print_stmt_as_block(body, body.span.hi(), inline.outcome);
+                if !self.print_disabled_head(span.lo(), body) {
+                    self.print_if_cond("while", span.lo(), cond, body.span.lo());
+                    self.nbsp();
+                    self.print_stmt_as_block(body, body.span.hi(), inline.outcome);
+                }
 
                 // Clear cache if necessary
                 if !inline.is_cached && self.single_line_stmt.is_some() {
@@ -2274,6 +2367,14 @@ impl<'ast> State<'_, 'ast> {
         vars: &'ast BoxSlice<'ast, SpannedOption<ast::VariableDefinition<'ast>>>,
         init_expr: &'ast ast::Expr<'ast>,
     ) {
+        // Like the head of a statement, the variables are copied if a part is disabled.
+        let head = span.until(init_expr.span);
+        if self.inline_config.is_partially_disabled(head) {
+            self.copy_span(head);
+            self.print_expr(init_expr);
+            return;
+        }
+
         let space_left = self.space_left();
 
         self.s.ibox(self.ind);
@@ -2331,6 +2432,13 @@ impl<'ast> State<'_, 'ast> {
         }
 
         self.cbox(0);
+        if self.print_disabled_head(span.lo(), body) {
+            self.end();
+            if set_inline_cache {
+                self.single_line_stmt = None;
+            }
+            return;
+        }
         self.s.ibox(self.ind);
         let open_paren = self.find_uncommented_char(span, '(').unwrap();
         self.print_word_at(span.lo(), "for");
@@ -2451,53 +2559,32 @@ impl<'ast> State<'_, 'ast> {
         let mut prev_then = then;
         let mut current_else = els_opt.as_deref();
         while let Some(els) = current_else {
-            if self.ends_with('}') {
-                // If there are comments with line breaks, don't add spaces to mixed comments
-                if self.has_comment_before_with(els.span.lo(), |cmnt| !cmnt.style.is_mixed()) {
-                    // If last comment is miced, ensure line break
-                    if self
-                        .print_comments(els.span.lo(), CommentConfig::skip_ws().mixed_no_break())
-                        .is_some_and(|cmnt| cmnt.is_mixed())
-                    {
-                        self.hardbreak();
-                    }
-                }
-                // Otherwise, ensure a non-breaking space is added
-                else if self
-                    .print_comments(
-                        els.span.lo(),
-                        CommentConfig::skip_ws()
-                            .mixed_no_break()
-                            .mixed_prev_space()
-                            .mixed_post_nbsp(),
-                    )
-                    .is_none()
-                {
-                    self.nbsp();
-                }
-            } else {
-                self.hardbreak_if_not_bol();
-                if self
-                    .print_comments(els.span.lo(), CommentConfig::skip_ws())
-                    .is_some_and(|cmnt| cmnt.is_mixed())
-                {
-                    self.hardbreak();
-                };
+            let then_hi = prev_then.span.hi();
+            let copied_else = self.disabled_else_pos(prev_then, current_else);
+            current_else = None;
+            if let ast::StmtKind::If(_, then, next_else) = &els.kind {
+                prev_then = then;
+                current_else = next_else.as_deref();
             }
 
+            if let Some(else_pos) = copied_else {
+                self.print_gap_before_copy(Span::new(then_hi, else_pos));
+                let body = if let ast::StmtKind::If(_, then, _) = &els.kind { then } else { els };
+                self.print_disabled_head(else_pos, body);
+                continue;
+            }
+
+            self.print_comments_after_block(then_hi, els.span.lo());
             self.ibox(0);
-            let else_pos = self.find_uncommented_char(prev_then.span.between(els.span), 'e');
+            let else_pos = self.find_uncommented_char(Span::new(then_hi, els.span.lo()), 'e');
             self.print_word_at(else_pos.unwrap(), "else ");
             match &els.kind {
-                ast::StmtKind::If(cond, then, next_else) => {
+                ast::StmtKind::If(cond, then, _) => {
                     self.print_if_no_else(els.span.lo(), cond, then, inline.outcome);
-                    prev_then = then;
-                    current_else = next_else.as_deref();
                 }
                 _ => {
                     self.print_stmt_as_block(els, span.hi(), inline.outcome);
                     self.end(); // end ibox for final else
-                    break;
                 }
             }
         }
@@ -2507,6 +2594,73 @@ impl<'ast> State<'_, 'ast> {
         if set_inline_cache {
             self.single_line_stmt = None;
         }
+    }
+
+    /// Prints the comments between a block that ends at `lo` and the keyword that continues its
+    /// statement, which is at or after `pos`, and separates the keyword from the block.
+    fn print_comments_after_block(&mut self, lo: BytePos, pos: BytePos) {
+        if self.ends_with('}') && !self.is_copied_past(lo) {
+            // If there are comments with line breaks, don't add spaces to mixed comments
+            if self.has_comment_before_with(pos, |cmnt| !cmnt.style.is_mixed()) {
+                // If last comment is miced, ensure line break
+                if self
+                    .print_comments(pos, CommentConfig::skip_ws().mixed_no_break())
+                    .is_some_and(|cmnt| cmnt.is_mixed())
+                {
+                    self.hardbreak();
+                }
+            }
+            // Otherwise, ensure a non-breaking space is added
+            else if self
+                .print_comments(
+                    pos,
+                    CommentConfig::skip_ws().mixed_no_break().mixed_prev_space().mixed_post_nbsp(),
+                )
+                .is_none()
+            {
+                self.nbsp();
+            }
+        } else {
+            self.hardbreak_if_not_bol();
+            if self
+                .print_comments(pos, CommentConfig::skip_ws())
+                .is_some_and(|cmnt| cmnt.is_mixed())
+            {
+                self.hardbreak();
+            };
+        }
+    }
+
+    /// Returns `true` if the source after `pos` was copied as well, which can end in a line
+    /// comment.
+    fn is_copied_past(&self, pos: BytePos) -> bool {
+        self.copied.is_some_and(|copied| copied.lo() <= pos && pos < copied.hi())
+    }
+
+    /// Like [`Self::print_comments_after_block`], for a keyword that is copied. `gap` is the source
+    /// between the block and the keyword.
+    fn print_gap_before_copy(&mut self, gap: Span) {
+        if self.is_on_copied_line(gap.hi()) || self.is_gap_copied(gap.hi()) {
+            // The keyword is copied together with the gap.
+        } else if self.peek_comment_before(gap.hi()).is_some()
+            && self.inline_config.is_disabled(gap)
+        {
+            self.copy_span(gap);
+        } else {
+            self.print_comments_after_block(gap.lo(), gap.hi());
+        }
+    }
+
+    /// Returns the position of `else` if any part of the head that it starts is disabled.
+    fn disabled_else_pos(
+        &self,
+        then: &ast::Stmt<'_>,
+        els: Option<&ast::Stmt<'_>>,
+    ) -> Option<BytePos> {
+        let els = els?;
+        let pos = self.find_uncommented_char(then.span.between(els.span), 'e').unwrap();
+        let body = if let ast::StmtKind::If(_, then, _) = &els.kind { then } else { els };
+        self.has_disabled_head(pos, body).then_some(pos)
     }
 
     /// Prints a `return` statement, optionally including a return expression.
@@ -2570,53 +2724,55 @@ impl<'ast> State<'_, 'ast> {
         if let Some((first, other)) = clauses.split_first() {
             // Print the 'try' clause
             let ast::TryCatchClause { args, block, span: try_span, .. } = first;
-            self.cbox(0);
-            self.ibox(0);
-            self.print_word_at(pos, "try ");
-            self.print_comments(expr.span.lo(), CommentConfig::skip_ws());
-            self.print_expr(expr);
-
-            // Print comments.
-            self.print_comments(
-                args.first().map(|p| p.span.lo()).unwrap_or_else(|| expr.span.lo()),
-                CommentConfig::skip_ws(),
-            );
-            if !self.is_beginning_of_line() {
-                self.nbsp();
-            }
-
-            if args.is_empty() {
-                self.end();
+            let head = Span::new(pos, block.span.lo() + BytePos(1));
+            if self.inline_config.is_partially_disabled(head) {
+                self.copy_head_and_print_block(head, block, try_span.hi());
             } else {
-                let returns_pos = self.find_uncommented_char(expr.span.between(args.span), 'r');
-                self.print_word_at(returns_pos.unwrap(), "returns ");
-                self.print_word("(");
-                self.zerobreak();
-                self.end();
-                let span = args.span.with_hi(block.span.lo());
-                self.commasep(
-                    args,
-                    span.lo(),
-                    span.hi(),
-                    |fmt, var| fmt.print_var(var, false),
-                    get_span!(),
-                    ListFormat::compact().with_delimiters(false),
+                self.cbox(0);
+                self.ibox(0);
+                self.print_word_at(pos, "try ");
+                self.print_comments(expr.span.lo(), CommentConfig::skip_ws());
+                self.print_expr(expr);
+
+                // Print comments.
+                self.print_comments(
+                    args.first().map(|p| p.span.lo()).unwrap_or_else(|| expr.span.lo()),
+                    CommentConfig::skip_ws(),
                 );
-                self.print_word(")");
-                self.nbsp();
-            }
-            if block.is_empty() {
-                self.print_block(block, *try_span);
-                self.end();
-            } else {
-                self.print_word("{");
-                self.end();
-                self.neverbreak();
-                self.print_trailing_comment_no_break(try_span.lo(), None);
-                self.print_block_without_braces(block, try_span.hi(), Some(self.ind));
-                if self.cursor.enabled || self.cursor.pos < try_span.hi() {
-                    self.print_word("}");
-                    self.cursor.advance_to(try_span.hi(), true);
+                if !self.is_beginning_of_line() {
+                    self.nbsp();
+                }
+
+                if args.is_empty() {
+                    self.end();
+                } else {
+                    let returns_pos = self.find_uncommented_char(expr.span.between(args.span), 'r');
+                    self.print_word_at(returns_pos.unwrap(), "returns ");
+                    self.print_word("(");
+                    self.zerobreak();
+                    self.end();
+                    let span = args.span.with_hi(block.span.lo());
+                    self.commasep(
+                        args,
+                        span.lo(),
+                        span.hi(),
+                        |fmt, var| fmt.print_var(var, false),
+                        get_span!(),
+                        ListFormat::compact().with_delimiters(false),
+                    );
+                    self.print_word(")");
+                    self.nbsp();
+                }
+                if block.is_empty() {
+                    self.print_block(block, *try_span);
+                    self.end();
+                } else {
+                    self.print_word("{");
+                    self.end();
+                    self.neverbreak();
+                    self.print_trailing_comment_no_break(try_span.lo(), None);
+                    self.print_block_without_braces(block, try_span.hi(), Some(self.ind));
+                    self.print_closing_brace(try_span.hi());
                 }
             }
 
@@ -2624,17 +2780,34 @@ impl<'ast> State<'_, 'ast> {
             if self.print_trailing_comment(try_span.hi(), other.first().map(|c| c.span.lo())) {
                 // if a trailing comment is printed at the very end, we have to manually
                 // adjust the offset to avoid having a double break.
-                self.break_offset_if_not_bol(0, self.ind, false);
+                if !other.first().is_some_and(|c| self.is_on_copied_line(c.span.lo())) {
+                    self.break_offset_if_not_bol(0, self.ind, false);
+                }
                 skip_ind = true;
             };
 
             let mut prev_block_multiline = self.is_multiline_block(block, false, true);
 
             // Handle 'catch' clauses
+            let mut prev_hi = try_span.hi();
             for (pos, ast::TryCatchClause { name, args, block, span: catch_span }) in
                 other.iter().delimited()
             {
                 let current_block_multiline = self.is_multiline_block(block, false, true);
+                let head = Span::new(catch_span.lo(), block.span.lo() + BytePos(1));
+                let gap = Span::new(prev_hi, catch_span.lo());
+                prev_hi = catch_span.hi();
+                // A clause that starts within a disabled line stays on that line.
+                if self.inline_config.is_partially_disabled(head)
+                    && self.inline_config.is_disabled(gap)
+                    && self.same_source_line(gap.lo(), gap.hi())
+                    && self.ends_with('}')
+                {
+                    self.copy_head_and_print_block(gap.to(head), block, catch_span.hi());
+                    prev_block_multiline = current_block_multiline;
+                    continue;
+                }
+
                 if !pos.is_first || !skip_ind {
                     if (pos.is_first && block.is_empty() && is_call_with_named_args(&expr.kind))
                         || (prev_block_multiline && (current_block_multiline || pos.is_last))
@@ -2652,6 +2825,13 @@ impl<'ast> State<'_, 'ast> {
                     catch_span.lo(),
                     CommentConfig::skip_ws().mixed_no_break().mixed_post_nbsp(),
                 );
+
+                if self.inline_config.is_partially_disabled(head) {
+                    self.end();
+                    self.copy_head_and_print_block(head, block, catch_span.hi());
+                    prev_block_multiline = current_block_multiline;
+                    continue;
+                }
 
                 self.print_word_at(catch_span.lo(), "catch ");
                 if !args.is_empty() {
@@ -2675,10 +2855,7 @@ impl<'ast> State<'_, 'ast> {
                     self.print_trailing_comment_no_break(catch_span.lo(), None);
                 }
                 self.print_block_without_braces(block, catch_span.hi(), Some(self.ind));
-                if self.cursor.enabled || self.cursor.pos < try_span.hi() {
-                    self.print_word("}");
-                    self.cursor.advance_to(catch_span.hi(), true);
-                }
+                self.print_closing_brace(catch_span.hi());
 
                 prev_block_multiline = current_block_multiline;
             }
@@ -2693,46 +2870,33 @@ impl<'ast> State<'_, 'ast> {
         then: &'ast ast::Stmt<'ast>,
         inline: bool,
     ) {
-        // Include the keyword, or a copy that starts at the condition drops it.
-        if !self.handle_span(Span::new(if_pos, then.span.lo()), true) {
-            self.print_if_cond("if", if_pos, cond, then.span.lo());
-            // The condition leaves the cursor past the start of the body. When only whitespace
-            // follows `)`, move the cursor back after it so the separator below checks that
-            // whitespace, not the first byte of a disabled line inside the body. Skip it when `)`
-            // is disabled, or when the body starts a disabled line it does not end with.
-            let body_lo = then.span.lo();
-            if self.cursor.enabled
-                && let Some(gap) = self.snippet(Span::new(cond.span.hi(), body_lo))
-                && gap.trim() == ")"
-                && let Some(close) = gap.find(')')
-                && let close = cond.span.hi() + BytePos(close as u32)
-                && !self.inline_config.is_disabled(Span::new(close, close + BytePos(1)))
-                && (!self.inline_config.is_disabled(Span::new(body_lo, body_lo + BytePos(1)))
-                    || self.inline_config.is_disabled(then.span))
-            {
-                self.cursor.pos = close + BytePos(1);
-            }
-            // if empty block without comments, ensure braces are inlined
-            if let ast::StmtKind::Block(block) = &then.kind
-                && block.is_empty()
-                && self.peek_comment_before(then.span.hi()).is_none()
-            {
-                self.neverbreak();
-                self.print_sep(Separator::Nbsp);
-            } else if inline
-                && is_call(&cond.kind)
-                && matches!(
-                    self.config.single_line_statement_blocks,
-                    config::SingleLineBlockStyle::Preserve
-                )
-            {
-                // Keep the body beside a wrapped call condition so Preserve sees the same
-                // layout on the next pass.
-                self.print_sep(Separator::Nbsp);
-            } else {
-                self.print_sep(Separator::Space);
-            }
+        if self.has_disabled_head(if_pos, then) {
+            self.end();
+            let _ = self.print_disabled_head(if_pos, then);
+            return;
         }
+        self.print_if_cond("if", if_pos, cond, then.span.lo());
+        // if empty block without comments, ensure braces are inlined
+        if let ast::StmtKind::Block(block) = &then.kind
+            && block.is_empty()
+            && self.peek_comment_before(then.span.hi()).is_none()
+        {
+            self.neverbreak();
+            self.nbsp();
+        } else if inline
+            && is_call(&cond.kind)
+            && matches!(
+                self.config.single_line_statement_blocks,
+                config::SingleLineBlockStyle::Preserve
+            )
+        {
+            // Keep the body beside a wrapped call condition so Preserve sees the same
+            // layout on the next pass.
+            self.nbsp();
+        } else {
+            self.space();
+        }
+        self.cursor.advance_to(then.span.lo(), true);
         self.end();
         self.print_stmt_as_block(then, then.span.hi(), inline);
         self.cursor.advance_to(then.span.hi(), true);
@@ -2755,6 +2919,102 @@ impl<'ast> State<'_, 'ast> {
             get_span!(),
             ListFormat::compact().break_cmnts().break_single(is_binary_expr(&cond.kind)),
         );
+    }
+
+    /// Returns the bodies of a control flow statement, including those of an `else if` chain.
+    fn stmt_bodies<'a, 'b>(stmt: &'a ast::Stmt<'b>) -> Vec<&'a ast::Stmt<'b>> {
+        let mut bodies = vec![];
+        let mut next = Some(stmt);
+        while let Some(stmt) = next.take() {
+            match &stmt.kind {
+                ast::StmtKind::If(_, then, els) => {
+                    bodies.push(&**then);
+                    next = els.as_deref();
+                }
+                ast::StmtKind::While(_, body)
+                | ast::StmtKind::DoWhile(body, _)
+                | ast::StmtKind::For { body, .. }
+                    if bodies.is_empty() =>
+                {
+                    bodies.push(&**body);
+                }
+                _ if !bodies.is_empty() => bodies.push(stmt),
+                _ => {}
+            }
+        }
+        bodies
+    }
+
+    /// Returns `true` if a control flow statement is copied as a whole.
+    ///
+    /// This is the case if a part outside of its bodies is disabled and a body has no braces, as
+    /// nothing separates the copied source from the rest of the statement then. It also applies to
+    /// a statement whose body is copied for this reason.
+    fn is_copied_without_braces(&self, stmt: &ast::Stmt<'_>) -> bool {
+        if !self.inline_config.is_partially_disabled(stmt.span) {
+            return false;
+        }
+        let bodies = Self::stmt_bodies(stmt);
+        let mut unbraced =
+            bodies.iter().filter(|body| !matches!(body.kind, ast::StmtKind::Block(_))).peekable();
+        unbraced.peek().is_some()
+            && (self.has_disabled_part_outside(stmt, &bodies)
+                || unbraced.any(|body| self.is_copied_without_braces(body)))
+    }
+
+    /// Returns `true` if any part of a statement outside of its `bodies` is disabled.
+    fn has_disabled_part_outside(&self, stmt: &ast::Stmt<'_>, bodies: &[&ast::Stmt<'_>]) -> bool {
+        let mut lo = stmt.span.lo();
+        for body in bodies {
+            if self.has_disabled_head(lo, body) {
+                return true;
+            }
+            lo = body.span.hi();
+        }
+        lo < stmt.span.hi() && self.inline_config.is_partially_disabled(stmt.span.with_lo(lo))
+    }
+
+    /// Returns `true` if any part of the head of a statement is disabled.
+    ///
+    /// The head goes from its keyword at `lo` to the first byte of its body.
+    fn has_disabled_head(&self, lo: BytePos, body: &ast::Stmt<'_>) -> bool {
+        self.inline_config.is_partially_disabled(Span::new(lo, body.span.lo() + BytePos(1)))
+    }
+
+    /// Prints a statement head and its body if any part of the head is disabled, and returns
+    /// whether it did.
+    ///
+    /// Such a head is copied as a whole, up to the opening brace. Formatting the other part would
+    /// move comments and line breaks, and with them the lines that a directive disables.
+    fn print_disabled_head(&mut self, lo: BytePos, body: &'ast ast::Stmt<'ast>) -> bool {
+        // A statement with a disabled head and a body without braces is copied as a whole.
+        let ast::StmtKind::Block(block) = &body.kind else { return false };
+        if !self.has_disabled_head(lo, body) {
+            return false;
+        }
+        let inline_parent = self.single_line_stmt.take();
+        let head = Span::new(lo, body.span.lo() + BytePos(1));
+        self.copy_head_and_print_block(head, block, body.span.hi());
+        self.cursor.advance_to(body.span.hi(), true);
+        self.single_line_stmt = inline_parent;
+        true
+    }
+
+    /// Copies a head that ends with an opening brace, and prints the block after it.
+    fn copy_head_and_print_block(
+        &mut self,
+        head: Span,
+        block: &'ast [ast::Stmt<'ast>],
+        pos_hi: BytePos,
+    ) {
+        if self.inline_config.is_disabled(Span::new(head.hi() - BytePos(1), pos_hi)) {
+            self.copy_span(head.with_hi(pos_hi));
+            self.cursor.advance_to(pos_hi, true);
+            return;
+        }
+        self.copy_span(head);
+        self.print_block_without_braces(block, pos_hi, Some(self.ind));
+        self.print_closing_brace(pos_hi);
     }
 
     fn print_emit_or_revert(
@@ -2808,8 +3068,82 @@ impl<'ast> State<'_, 'ast> {
         );
     }
 
+    /// Collects the starts of the copied source in the statements of a function body.
+    fn collect_copied_starts(&mut self, stmts: &[ast::Stmt<'_>]) {
+        for stmt in stmts {
+            if self.starts_with_copy(stmt) {
+                self.copied_starts.push(stmt.span.lo());
+            }
+            match &stmt.kind {
+                ast::StmtKind::Block(block) | ast::StmtKind::UncheckedBlock(block) => {
+                    self.collect_copied_starts(block);
+                }
+                ast::StmtKind::While(_, body) | ast::StmtKind::For { body, .. } => {
+                    self.collect_copied_starts(std::slice::from_ref(body));
+                }
+                ast::StmtKind::DoWhile(body, cond) => {
+                    self.collect_copied_starts(std::slice::from_ref(body));
+                    let tail = body.span.between(cond.span);
+                    let while_pos = self.find_uncommented_char(tail, 'w').unwrap();
+                    if self.inline_config.is_partially_disabled(stmt.span.with_lo(while_pos)) {
+                        self.copied_starts.push(while_pos);
+                    }
+                }
+                ast::StmtKind::If(_, then, els) => {
+                    self.collect_copied_starts(std::slice::from_ref(then));
+                    self.copied_starts.extend(self.disabled_else_pos(then, els.as_deref()));
+                    if let Some(els) = els {
+                        self.collect_copied_starts(std::slice::from_ref(els));
+                    }
+                }
+                ast::StmtKind::Try(ast::StmtTry { clauses, .. }) => {
+                    for (i, ast::TryCatchClause { block, span, .. }) in clauses.iter().enumerate() {
+                        let head = span.with_hi(block.span.lo() + BytePos(1));
+                        if i > 0 && self.inline_config.is_partially_disabled(head) {
+                            self.copied_starts.push(span.lo());
+                        }
+                        self.collect_copied_starts(block);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns `true` if the source of a statement is copied at least up to its body or
+    /// initializer.
+    fn starts_with_copy(&self, stmt: &ast::Stmt<'_>) -> bool {
+        if self.inline_config.is_disabled(stmt.span) || self.is_copied_without_braces(stmt) {
+            return true;
+        }
+        let head_hi = match &stmt.kind {
+            ast::StmtKind::If(_, body, _)
+            | ast::StmtKind::While(_, body)
+            | ast::StmtKind::DoWhile(body, _)
+            | ast::StmtKind::For { body, .. } => body.span.lo() + BytePos(1),
+            ast::StmtKind::UncheckedBlock(_) => {
+                self.find_opening_brace(stmt.span).unwrap() + BytePos(1)
+            }
+            ast::StmtKind::Try(ast::StmtTry { clauses, .. }) => {
+                clauses[0].block.span.lo() + BytePos(1)
+            }
+            ast::StmtKind::DeclMulti(_, init) => init.span.lo(),
+            ast::StmtKind::DeclSingle(ast::VariableDefinition {
+                name: Some(name),
+                initializer,
+                ..
+            }) => initializer.as_ref().map_or(name.span.hi(), |init| init.span.lo()),
+            _ => return false,
+        };
+        self.inline_config.is_partially_disabled(stmt.span.with_hi(head_hi))
+    }
+
     // Body of a if/loop.
     fn print_stmt_as_block(&mut self, stmt: &'ast ast::Stmt<'ast>, pos_hi: BytePos, inline: bool) {
+        // The head that is printed before the body can leave the cursor past its start.
+        if self.cursor.enabled && self.cursor.pos > stmt.span.lo() {
+            self.cursor.pos = stmt.span.lo();
+        }
         if self.handle_span(stmt.span, false) {
             return;
         }
@@ -2832,9 +3166,18 @@ impl<'ast> State<'_, 'ast> {
             // Reset cache for nested (child) stmts within this (parent) block.
             let inline_parent = self.single_line_stmt.take();
 
-            self.print_word("{");
-            self.print_block_without_braces(stmts, pos_hi, Some(self.ind));
-            self.print_word("}");
+            if matches!(stmt.kind, ast::StmtKind::Block(_)) {
+                self.print_word("{");
+                self.print_block_without_braces(stmts, pos_hi, Some(self.ind));
+                self.print_closing_brace(stmt.span.hi());
+            } else {
+                // These braces are not in the source, so they do not move the cursor.
+                self.word("{");
+                self.print_block_without_braces(stmts, pos_hi, Some(self.ind));
+                self.word("}");
+                // Nothing after this brace continues the source copied before it.
+                self.cursor.enabled = true;
+            }
 
             // Restore cache for the rest of stmts within the same height.
             self.single_line_stmt = inline_parent;
@@ -2855,6 +3198,11 @@ impl<'ast> State<'_, 'ast> {
         // Dangling-else guard runs before the cache check so an inlined parent can't
         // coerce this `if` into dropping braces and rebinding its `else`.
         if Self::then_block_can_capture_trailing_else(then, els_opt.is_some()) {
+            return Decision { outcome: false, is_cached: false };
+        }
+
+        // A head that is copied keeps the braces of its body.
+        if self.has_disabled_part_outside(stmt, &Self::stmt_bodies(stmt)) {
             return Decision { outcome: false, is_cached: false };
         }
 
