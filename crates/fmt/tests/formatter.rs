@@ -416,9 +416,8 @@ fn disabled_line_inside_statement_prints_keywords_once() {
 "#;
     let expected = r#"contract C {
     function f(uint256 kind) internal returns (uint256) {
-        if (kind == 1) {
-            a();
-        } else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
+        if (kind == 1) a();
+        else if (kind == 2) b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
         if (kind == 3) a();
         else b(alpha00000001, alpha00000002, alpha00000003,     alpha00000004, alpha00000005, alpha00000006); // forgefmt: disable-line
         // forgefmt: disable-next-line
@@ -473,7 +472,8 @@ fn disabled_line_after_split_keyword_keeps_code() {
     function f(uint256 kind) internal {
         if (kind == 1) {
             a();
-        } else if (kind == 2)   b(); // forgefmt: disable-line
+        } else
+            if (kind == 2)   b(); // forgefmt: disable-line
         unchecked // forgefmt: disable-line
         {   total = kind   * 2; } // forgefmt: disable-line
         unchecked // comment
@@ -495,6 +495,683 @@ fn disabled_line_after_split_keyword_keeps_code() {
     assert_eq!(format(expected, path, config.clone()), expected);
     let formatted = format(&source.replace('\n', "\r\n"), path, config);
     assert_eq!(formatted.replace("\r\n", "\n"), expected);
+}
+
+#[test]
+fn disabled_line_after_condition_or_header_keeps_code() {
+    // A directive disables a part of a statement head or of a function header. The head is copied
+    // as a whole then, so the copy must not drop or repeat the code and comments around that part.
+    let source = r#"interface I {
+    function get(address self) external view
+        returns (  uint256); // forgefmt: disable-line
+    function find(address self) // forgefmt: disable-line
+        returns (  uint256); // forgefmt: disable-line
+    function count(address self) external returns
+        // forgefmt: disable-next-line
+        (  uint256);
+    function set(address self) external returns
+        (  uint256); // forgefmt: disable-line
+    function list(address self) external returns // comment
+        ( // forgefmt: disable-line
+        uint256 a, uint256 b);
+}
+
+contract C {
+    function g(uint256 kind)
+        only(  kind) {} // forgefmt: disable-line
+
+    function g(bool self) public
+        returns (  uint256) // forgefmt: disable-line
+        /* comment */ {
+        a();
+    }
+
+    function g(bytes32 self) public
+        returns (  uint256) // forgefmt: disable-line
+        /* one */ /* two */ {
+        a();
+    }
+
+    function g(address self)
+        returns (  uint256) // forgefmt: disable-line
+    {
+        a();
+    }
+
+    function g(int256 self) // forgefmt: disable-line
+        returns (  uint256) // forgefmt: disable-line
+    { // forgefmt: disable-line
+        a();
+    }
+
+    function f(uint256 kind) public pure
+        only(  kind) // forgefmt: disable-line
+        returns (uint256)
+    { // forgefmt: disable-line
+        if
+            (kind == 1)   a(); // forgefmt: disable-line
+        if // comment
+        (kind == 2)   a(); // forgefmt: disable-line
+        if (kind == 3)
+        { // forgefmt: disable-line
+            a();
+        }
+        while
+            (  kind > 4) { // forgefmt: disable-line
+            a();
+        }
+        if // comment
+            (kind == 2)   a(); // forgefmt: disable-line
+        while (kind == 3)
+            {   a(); } // forgefmt: disable-line
+        do {
+            a();
+        } while
+            (  kind > 5); // forgefmt: disable-line
+        for (uint256 i; i < 1; i++)
+            {   a(); // forgefmt: disable-line
+        }
+        for (uint256 i = 0; // comment
+            i < 10; ++i)
+            { // forgefmt: disable-line
+            a();
+        }
+        for (uint256 i;   i < 1; i++) { // forgefmt: disable-line
+            a();
+        }
+        if (kind == 4) {
+            a();
+        } else
+            { // forgefmt: disable-line
+            a();
+        }
+        (uint256 x, uint256 y) =
+            two(  kind); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        (uint256 v,   uint256 w) =
+            two(kind);
+        unchecked
+            /* comment */ {   x = y   * 2; // forgefmt: disable-line
+        }
+    }
+}
+"#;
+    let expected = r#"interface I {
+    function get(address self) external view
+        returns (  uint256); // forgefmt: disable-line
+    function find(address self) // forgefmt: disable-line
+        returns (  uint256); // forgefmt: disable-line
+    function count(address self) external returns
+        // forgefmt: disable-next-line
+        (  uint256);
+    function set(address self) external returns
+        (  uint256); // forgefmt: disable-line
+    function list(address self) external returns // comment
+        ( // forgefmt: disable-line
+        uint256 a, uint256 b);
+}
+
+contract C {
+    function g(uint256 kind)
+        only(  kind) {} // forgefmt: disable-line
+
+    function g(bool self) public
+        returns (  uint256) // forgefmt: disable-line
+        /* comment */ {
+        a();
+    }
+
+    function g(bytes32 self) public
+        returns (  uint256) // forgefmt: disable-line
+        /* one */ /* two */ {
+        a();
+    }
+
+    function g(address self)
+        returns (  uint256) // forgefmt: disable-line
+    {
+        a();
+    }
+
+    function g(int256 self) // forgefmt: disable-line
+        returns (  uint256) // forgefmt: disable-line
+    { // forgefmt: disable-line
+        a();
+    }
+
+    function f(uint256 kind) public pure
+        only(  kind) // forgefmt: disable-line
+        returns (uint256)
+    { // forgefmt: disable-line
+        if
+            (kind == 1)   a(); // forgefmt: disable-line
+        if // comment
+        (kind == 2)   a(); // forgefmt: disable-line
+        if (kind == 3)
+        { // forgefmt: disable-line
+            a();
+        }
+        while
+            (  kind > 4) { // forgefmt: disable-line
+            a();
+        }
+        if // comment
+            (kind == 2)   a(); // forgefmt: disable-line
+        while (kind == 3)
+            {   a(); } // forgefmt: disable-line
+        do {
+            a();
+        } while
+            (  kind > 5); // forgefmt: disable-line
+        for (uint256 i; i < 1; i++)
+            {   a(); // forgefmt: disable-line
+        }
+        for (uint256 i = 0; // comment
+            i < 10; ++i)
+            { // forgefmt: disable-line
+            a();
+        }
+        for (uint256 i;   i < 1; i++) { // forgefmt: disable-line
+            a();
+        }
+        if (kind == 4) {
+            a();
+        } else
+            { // forgefmt: disable-line
+            a();
+        }
+        (uint256 x, uint256 y) =
+            two(  kind); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        (uint256 v,   uint256 w) =
+            two(kind);
+        unchecked
+            /* comment */ {   x = y   * 2; // forgefmt: disable-line
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config.clone()), expected);
+    let formatted = format(&source.replace('\n', "\r\n"), path, config);
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
+}
+
+#[test]
+fn disabled_block_before_body_is_idempotent() {
+    // A disabled block starts or ends between a head and the disabled line of its brace.
+    let source = r#"contract C {
+    // forgefmt: disable-start
+    function g()   returns   (uint256 r)
+    // forgefmt: disable-end
+    {   r = 1;   } // forgefmt: disable-line
+
+    function f(bool a) public {
+        while (a) // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+        if (a) // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+        for (uint256 i; i < 1; i++) // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    // forgefmt: disable-start
+    function g()   returns   (uint256 r)
+    // forgefmt: disable-end
+    {   r = 1;   } // forgefmt: disable-line
+
+    function f(bool a) public {
+        while (a) // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+        if (a) // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+        for (uint256 i; i < 1; i++) // forgefmt: disable-start
+        { // forgefmt: disable-line
+            x(  1);
+            // forgefmt: disable-end
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn disabled_end_of_split_head_keeps_spacing() {
+    let source = r#"contract C {
+    function f(uint256 a) public {
+        for (uint256 i; i < 1;
+            i++)   {   x(  1); } // forgefmt: disable-line
+        while (a ==
+            1)   {   x(  1); } // forgefmt: disable-line
+        if (a ==
+            1)   {   x(  1); } // forgefmt: disable-line
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    let expected = r#"contract C {
+    function f(uint256 a) public {
+        for (uint256 i; i < 1;
+            i++)   {   x(  1); } // forgefmt: disable-line
+        while (a ==
+            1)   {   x(  1); } // forgefmt: disable-line
+        if (a ==
+            1)   {   x(  1); } // forgefmt: disable-line
+    }
+}
+"#;
+    assert_eq!(format(source, path, config.clone()), expected);
+    let formatted = format(&source.replace('\n', "\r\n"), path, config);
+    assert_eq!(formatted.replace("\r\n", "\n"), expected);
+}
+
+#[test]
+fn disabled_brace_after_comment_keeps_spacing() {
+    // A comment before a disabled brace stays there, instead of moving into the parentheses of the
+    // condition or before `else`.
+    let source = r#"contract C {
+    function f(uint256 k) public {
+        while (k > 0) // z
+        { // forgefmt: disable-line
+            x(  1);
+        }
+        if (k > 0) {
+            x(  1);
+        } else // z
+        { // forgefmt: disable-line
+            x(  1);
+        }
+        if (k > 1) {
+            x(  1);
+        } /* z */ else
+        {   x(  1); // forgefmt: disable-line
+            x(  2);
+        }
+        if (k > 2) {
+            x(  1);
+        } /* y */ /* z */ else {   x(  1);   } // forgefmt: disable-line
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f(uint256 k) public {
+        while (k > 0) // z
+        { // forgefmt: disable-line
+            x(1);
+        }
+        if (k > 0) {
+            x(1);
+        } else // z
+        { // forgefmt: disable-line
+            x(1);
+        }
+        if (k > 1) {
+            x(1);
+        } /* z */ else
+        {   x(  1); // forgefmt: disable-line
+            x(2);
+        }
+        if (k > 2) {
+            x(1);
+        } /* y */ /* z */ else {   x(  1);   } // forgefmt: disable-line
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 40, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn comment_between_disabled_head_and_body_is_idempotent() {
+    // Whether the condition fits must not depend on the comment that is copied with it.
+    let source = r#"contract C {
+    function f() public {
+        // forgefmt: disable-next-line
+        if (foo(aaaaaaa, bbbbbbbbb))
+        // c
+        { x(  1); }
+        // forgefmt: disable-next-line
+        while (foo(aaaaaaa, bbbbbbbbb))
+        // c
+        { x(  1); }
+        // forgefmt: disable-next-line
+        while (foo(aaaaaaa, bbbbbbbbb))
+        /* c */ { x(  1); }
+        while (foo(aaaaaaa, bbbbbbbbb)) /* c */
+        { // forgefmt: disable-line
+            x(  1);
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() public {
+        // forgefmt: disable-next-line
+        if (foo(aaaaaaa, bbbbbbbbb))
+        // c
+        {
+            x(1);
+        }
+        // forgefmt: disable-next-line
+        while (foo(aaaaaaa, bbbbbbbbb))
+        // c
+        {
+            x(1);
+        }
+        // forgefmt: disable-next-line
+        while (foo(aaaaaaa, bbbbbbbbb))
+        /* c */ {
+            x(1);
+        }
+        while (foo(aaaaaaa, bbbbbbbbb)) /* c */
+        { // forgefmt: disable-line
+            x(1);
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 48, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn disabled_line_in_statement_keeps_all_code() {
+    // Disable each line of each statement in turn. Apart from braces and whitespace, the output
+    // must have the same code, and each comment once.
+    let statements = [
+        "if (a == // z\n1) // y\n{ x(  1);\nx(  2); }",
+        "if (a ==\n1) // y\nx(  1);\nelse // z\nx(  2);",
+        "if (b) { x(  1); } else // z\nif (a ==\n1) {}\nelse\n{ x(  2);\n}",
+        "while (foo(aaaaaaa,\nbbbbbbbbb)) // z\n{ x(  1);\nx(  2); }",
+        "while (b) a\n= 1;",
+        "for (uint256 i; i < 1;\ni++) // z\n{ x(  1);\nx(  2); }",
+        "for (;;)\nif (a ==\n1) {}",
+        "do {\nx(  1);\n}\nwhile (a == // z\n1);",
+        "unchecked // z\n{ x(  1);\nx(  2); }",
+        "(uint256 p,\nuint256   q) =\ntwo(  1);",
+        "try c.d() {\nx(  1);\n} catch {\nif (b) {\nx(  1);\n}\n}",
+        "uint256 p = 1;\nuint256\nq\n= x(  1);",
+        "assembly {\nif a {\nlet p := 1 // z\n}\n}",
+        "do x(  1);\nwhile (b);",
+        "do x(  1); // z\nwhile (b);",
+        "if (b) x(  1); else\nx(  2);",
+        "if (b)\nx(  1);\n// z\nelse\nx(  2);",
+        "if (a ==\n1)\nif (foo(aaaaaaa, bbbbbbbbb, ccccccccc)) { x(  1); } else { x(  2); }",
+        "if (b) {\nif (b) {\nx(  1);\n}\n} while (b) {\nx(  2);\n}",
+        "if (b) {\nx(  1);\n} if (b) x(  2);\nelse x(  3);",
+        "try c.d() {\nx(  1);\n} catch {} x(  2);",
+        "{\nx(  1);\n} uint256   p  =\n2;",
+    ];
+    let path = Path::new("test.sol");
+    let code_and_comments = |s: &str| {
+        let (mut code, mut comments) = (String::new(), Vec::new());
+        for line in s.lines() {
+            let (before, comment) = line.split_once("//").unwrap_or((line, ""));
+            code.extend(before.chars().filter(|c| !c.is_whitespace() && !matches!(c, '{' | '}')));
+            comments.extend((!comment.is_empty()).then(|| comment.trim().to_string()));
+        }
+        comments.sort();
+        (code, comments)
+    };
+    for statement in statements {
+        for (disabled, is_next_line) in
+            (0..statement.lines().count()).flat_map(|i| [(i, false), (i, true)])
+        {
+            for (line_length, wrap_comments, newline) in
+                [(120, false, "\n"), (40, false, "\r\n"), (40, true, "\n"), (120, true, "\r\n")]
+            {
+                let mut source =
+                    String::from("contract C {\nfunction f(uint256 a, bool b) public {\n");
+                for (i, line) in statement.lines().enumerate() {
+                    let is_disabled = i == disabled;
+                    // A comment before `=` is dropped.
+                    let is_next_line =
+                        line.contains("//") || (is_next_line && !line.starts_with('='));
+                    if is_disabled && is_next_line {
+                        source.push_str("// forgefmt: disable-next-line\n");
+                    }
+                    source.push_str(line);
+                    if is_disabled && !is_next_line {
+                        source.push_str(" // forgefmt: disable-line");
+                    }
+                    source.push('\n');
+                }
+                source.push_str("y(  3);\n}\n}\n");
+                let source = source.replace('\n', newline);
+                let config =
+                    Arc::new(FormatterConfig { line_length, wrap_comments, ..Default::default() });
+                let formatted = format(&source, path, config.clone());
+                assert_eq!(
+                    code_and_comments(&formatted),
+                    code_and_comments(&source),
+                    "{source}\n{formatted}"
+                );
+                assert_eq!(format(&formatted, path, config), formatted, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn disabled_statement_stays_as_written() {
+    // A statement that has a body without braces is copied as a whole. A copied statement stays on
+    // the disabled line that it starts on.
+    let source = r#"contract C {
+    function f(uint256 a, bool b) public {
+        do x(  1); // forgefmt: disable-line
+        while (a > 0);
+        if (b) x(  1); else // forgefmt: disable-line
+            x(  2);
+        if (b)
+            x(  1); // forgefmt: disable-line
+        // c
+        else x(  2); // forgefmt: disable-line
+        if (b) {
+            if (a == 1) {
+                x(1);
+            }
+        } while (a  > 0) { // forgefmt: disable-line
+            x(2);
+        }
+        try c.d() {
+            x(1);
+        } catch   {} x(  2); // forgefmt: disable-line
+        uint256 z  = // forgefmt: disable-line
+            2;
+    }
+}
+"#;
+    let path = Path::new("test.sol");
+    for newline in ["\n", "\r\n"] {
+        let formatted =
+            format(&source.replace('\n', newline), path, Arc::new(FormatterConfig::default()));
+        // Copied source keeps its line endings.
+        assert_eq!(formatted.replace('\r', ""), source);
+    }
+}
+
+#[test]
+fn disabled_brace_and_statement_keep_closing_brace() {
+    // The copies are wider than a line, so they are printed directly. The closing brace must not
+    // end up in the comment.
+    let source = r#"contract C {
+    function f(bool b) public {
+        if (b) {} /* c */
+        else
+        { // forgefmt: disable-line
+            x(  3); // forgefmt: disable-line
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig { line_length: 32, ..Default::default() });
+    assert_eq!(format(source, Path::new("test.sol"), config), source);
+}
+
+#[test]
+fn disabled_constant_and_assembly_braces_are_printed_once() {
+    let source = r#"contract C {
+    uint256 internal constant A = 1;
+    uint256 internal
+        constant B =   A; // forgefmt: disable-line
+
+    function f() public {
+        assembly {
+            if a { // forgefmt: disable-line
+                mstore(0x40, 1)
+            }
+            mstore(0x40, 1) // z
+        } // forgefmt: disable-line
+    }
+}
+"#;
+    for newline in ["\n", "\r\n"] {
+        let config = Arc::new(FormatterConfig::default());
+        let formatted = format(&source.replace('\n', newline), Path::new("test.sol"), config);
+        assert_eq!(formatted.replace('\r', ""), source);
+    }
+}
+
+#[test]
+fn disabled_line_before_modifier_without_parentheses_keeps_code() {
+    // Such a modifier has no parameter span, so a copy of its header starts after the name.
+    let source = r#"abstract contract C {
+    uint256   a; // forgefmt: disable-line
+
+    modifier m {
+        _;
+    }
+
+    modifier n
+        virtual   override { // forgefmt: disable-line
+        _;
+    }
+
+    modifier o
+        virtual  ; // forgefmt: disable-line
+}
+"#;
+    let expected = r#"abstract contract C {
+    uint256   a; // forgefmt: disable-line
+
+    modifier m() {
+        _;
+    }
+
+    modifier n()
+        virtual   override { // forgefmt: disable-line
+        _;
+    }
+
+    modifier o()
+        virtual  ; // forgefmt: disable-line
+}
+"#;
+    let path = Path::new("test.sol");
+    for newline in ["\n", "\r\n"] {
+        let config = Arc::new(FormatterConfig::default());
+        let formatted = format(&source.replace('\n', newline), path, config.clone());
+        assert_eq!(formatted, expected);
+        assert_eq!(format(&formatted, path, config), expected);
+    }
+}
+
+#[test]
+fn disabled_line_inside_list_or_block_stays_as_written() {
+    // Apart from the disabled lines, the source is already formatted.
+    let source = r#"contract C {
+    function f(uint256 a) public returns (uint256) {
+        x(  a); // forgefmt: disable-line
+        b = a == 1
+            // forgefmt: disable-next-line
+            || a == 2   || a == 3 || a == 4
+            || a == 5;
+        x(y(a,
+            1,   2), 3); // forgefmt: disable-line
+        x([a, 1],
+            2,   3); // forgefmt: disable-line
+        if (a == 1) {
+        // forgefmt: disable-start
+        }
+        // forgefmt: disable-end
+        else { a++; } // forgefmt: disable-line
+        do {
+            a++;
+        } while (a   == 2); // forgefmt: disable-line
+        // forgefmt: disable-next-line
+        unchecked   {
+            { // forgefmt: disable-line
+                a++;
+            }
+        }
+        if (a == 2) { // forgefmt: disable-line
+            {   a++; // forgefmt: disable-line
+            }
+        }
+    }
+}
+"#;
+    // A directive on a line of its own is copied with the line break after it.
+    let crlf = source
+        .replace("disable-next-line\n", "disable-next-line\r\n")
+        .replace("disable-start\n", "disable-start\r\n");
+    let path = Path::new("test.sol");
+    for line_length in [60, 80, 120] {
+        let config = Arc::new(FormatterConfig { line_length, ..Default::default() });
+        assert_eq!(format(source, path, config.clone()), source);
+        assert_eq!(format(&source.replace('\n', "\r\n"), path, config.clone()), crlf);
+        assert_eq!(format(&crlf, path, config), crlf);
+    }
+}
+
+#[test]
+fn whitespace_before_disabled_line_does_not_change_layout() {
+    let source = |spaces: &str, newline: &str| {
+        format!(
+            "contract C {{
+    address constant WETH_TOKEN_ADDR ={spaces}
+        0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2; // forgefmt: disable-line
+}}
+"
+        )
+        .replace('\n', newline)
+    };
+    let config = Arc::new(FormatterConfig { line_length: 80, ..Default::default() });
+    let path = Path::new("test.sol");
+    for newline in ["\n", "\r\n"] {
+        for spaces in ["", " ", "\t", "  "] {
+            let formatted = format(&source(spaces, newline), path, config.clone());
+            assert_eq!(formatted, source("", "\n"));
+        }
+    }
 }
 
 #[test]

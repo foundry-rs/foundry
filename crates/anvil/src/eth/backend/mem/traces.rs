@@ -960,28 +960,30 @@ where
             let traces = match &opts.tracer {
                 Some(GethDebugTracerType::BuiltInTracer(
                     GethDebugBuiltInTracerType::CallTracer,
-                )) => {
-                    call_config_from_tracer_config(opts.tracer_config.clone()).ok().map(|config| {
+                )) => call_config_from_tracer_config(opts.tracer_config.clone()).ok().map(
+                    |call_config| {
                         self.replay_block_geth_traces(
                             block,
                             |inspector| {
                                 inspector.with_tracing_config(
-                                    TracingInspectorConfig::from_geth_call_config(&config),
+                                    TracingInspectorConfig::from_geth_call_config(&call_config),
                                 )
                             },
-                            |inspector, _, gas_limit, mined| {
-                                let tracer = inspector.tracer.expect("the replay inspector traces");
+                            |inspector, executed, gas_limit, mined| {
                                 DebugTrace::Geth(
-                                    tracer
-                                        .with_transaction_gas_limit(gas_limit)
-                                        .geth_builder()
-                                        .geth_call_traces(config, mined.gas_used)
+                                    inspector
+                                        .into_geth_call_traces(
+                                            call_config,
+                                            gas_limit,
+                                            mined.gas_used,
+                                            &executed.result.logs,
+                                        )
                                         .into(),
                                 )
                             },
                         )
-                    })
-                }
+                    },
+                ),
                 None => Some(self.replay_block_geth_traces(
                     block,
                     |inspector| (inspector, RawStructLogInspector::new(opts.config)),
@@ -1066,18 +1068,22 @@ where
                     GethDebugBuiltInTracerType::CallTracer => {
                         let call_config = call_config_from_tracer_config(tracer_config)
                             .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-                        let inspector = TracingInspector::new(
-                            TracingInspectorConfig::from_geth_call_config(&call_config),
-                        );
                         return self.replay_tx_with_inspector(
                             tx.info.transaction_hash,
-                            |_| inspector,
-                            |_, _, inspector, prepared, _| {
+                            |inspector| {
+                                inspector.with_tracing_config(
+                                    TracingInspectorConfig::from_geth_call_config(&call_config),
+                                )
+                            },
+                            |executed, _, inspector, prepared, _| {
                                 DebugTrace::Geth(
                                     inspector
-                                        .with_transaction_gas_limit(prepared.tx.gas_limit())
-                                        .geth_builder()
-                                        .geth_call_traces(call_config, tx.info.gas_used)
+                                        .into_geth_call_traces(
+                                            call_config,
+                                            prepared.tx.gas_limit(),
+                                            tx.info.gas_used,
+                                            &executed.result.logs,
+                                        )
                                         .into(),
                                 )
                             },

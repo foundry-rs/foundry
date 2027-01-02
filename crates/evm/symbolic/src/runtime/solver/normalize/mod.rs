@@ -367,7 +367,28 @@ fn normalize_bounded_comparisons(
     normalized
 }
 
-fn normalize_bounded_group(cx: &mut SymCx, mut constraints: Vec<SymBoolExpr>) -> Vec<SymBoolExpr> {
+/// Simplifies a group of conjuncts that shares no symbol with the others.
+///
+/// The rules for products and quotients look for the zero check of a whole word, such as the
+/// `price != 0` that a division by the price needs. Without a quotient or a product of two
+/// symbolic values, the check of a choice is split into one part for each arm instead, as the path
+/// often decides some of them.
+fn normalize_bounded_group(cx: &mut SymCx, constraints: Vec<SymBoolExpr>) -> Vec<SymBoolExpr> {
+    if constraints.iter().any(SymBoolExpr::contains_hard_arith) {
+        return simplify_bounded_group(cx, constraints);
+    }
+    cx.split_zero_checks = true;
+    let count = constraints.len();
+    let constraints = normalize_constraint_batch(
+        constraints.into_iter().map(|constraint| normalize_bool_for_solver(cx, constraint)),
+        count,
+    );
+    let constraints = simplify_bounded_group(cx, constraints);
+    cx.split_zero_checks = false;
+    constraints
+}
+
+fn simplify_bounded_group(cx: &mut SymCx, mut constraints: Vec<SymBoolExpr>) -> Vec<SymBoolExpr> {
     // The conjuncts from this index on are settled: the last pass left them as they are, next to
     // the same other conjuncts. That holds until this pass changes a conjunct before them.
     let mut settled = usize::MAX;
@@ -1495,9 +1516,6 @@ impl ConstraintContext {
         };
         let negate =
             |cx: &mut SymCx, value: SymBoolExpr| if negated { value.not(cx) } else { value };
-        if negated && let Some(normalized) = self.normalize_signed_add_comparison(cx, inner) {
-            return normalized.not(cx);
-        }
         // A kept original is revisited, so only add its rewrite while the context lacks it.
         if let SymBoolExprKind::Cmp(op, left, right) = inner.kind()
             && let Some((normalized, keep)) = self.normalize_udiv_comparison(cx, *op, left, right)
@@ -1512,6 +1530,11 @@ impl ConstraintContext {
         }
         if let Some(ordered) = self.order_guarded_difference_comparison(cx, inner) {
             return negate(cx, ordered);
+        }
+        if let Some(word) = inner.zero_check_operand()
+            && let Some(other_arm) = self.exclude_arm(cx, word, negated)
+        {
+            return other_arm;
         }
 
         // Each decided predicate is the value of `inner`; the result applies the negation.
@@ -1601,14 +1624,19 @@ impl ConstraintContext {
         if let Some(value) = self.exact_values.get(&expr).copied() {
             return SymExpr::constant(cx, value);
         }
-        if let SymExprKind::Ite(condition, then_value, else_value) = expr.kind() {
-            if let Some(condition) = self.reduce_condition(cx, condition) {
-                return match condition.as_const() {
-                    Some(true) => then_value.clone(),
-                    Some(false) => else_value.clone(),
+        let expr = match expr.kind() {
+            SymExprKind::Ite(condition, then_value, else_value)
+                if let Some(condition) = self.reduce_condition(cx, condition) =>
+            {
+                match condition.as_const() {
+                    Some(true) => return then_value.clone(),
+                    Some(false) => return else_value.clone(),
                     None => SymExpr::ite(cx, condition, then_value.clone(), else_value.clone()),
-                };
+                }
             }
+            _ => expr,
+        };
+        if let SymExprKind::Ite(condition, then_value, else_value) = expr.kind() {
             if let Some(condition) = self.normalize_signed_add_comparison(cx, condition) {
                 return SymExpr::ite(cx, condition, then_value.clone(), else_value.clone());
             }
@@ -1699,9 +1727,28 @@ impl ConstraintContext {
         expr
     }
 
+    /// Decides the condition of a choice that is zero, or `nonzero`, if one of its arms is not:
+    /// `ite(c, a, b) == 0 => !c && b == 0` for a nonzero `a`.
+    fn exclude_arm(&self, cx: &mut SymCx, word: &SymExpr, nonzero: bool) -> Option<SymBoolExpr> {
+        let SymExprKind::Ite(condition, then_value, else_value) = word.kind() else { return None };
+        let [then_check, else_check] = [then_value, else_value].map(|value| {
+            let check = SymBoolExpr::eq_word_const(cx, value, U256::ZERO);
+            normalize_bool_for_solver(cx, check)
+        });
+        let (condition, check) = if self.condition_value(cx, &then_check) == Some(nonzero) {
+            (condition.clone().not(cx), else_check)
+        } else if self.condition_value(cx, &else_check) == Some(nonzero) {
+            (condition.clone(), then_check)
+        } else {
+            return None;
+        };
+        let check = if nonzero { check.not(cx) } else { check };
+        Some(SymBoolExpr::and(cx, vec![condition, check]))
+    }
+
     /// Returns `condition` without the parts that the context decides, or `None` if there are none.
-    /// The path holds the zero check of a choice as one part for each arm, and other conditions can
-    /// contain these parts again.
+    /// The path can hold the zero check of a choice as one part for each arm, and other conditions
+    /// can contain these parts again.
     fn reduce_condition(&self, cx: &mut SymCx, condition: &SymBoolExpr) -> Option<SymBoolExpr> {
         if let Some(value) = self.condition_value(cx, condition) {
             return Some(SymBoolExpr::constant(cx, value));
@@ -1855,13 +1902,16 @@ impl ConstraintContext {
         }
     }
 
-    /// Simplifies signed addition and subtraction guards once the operand ranges rule out
-    /// overflow or establish their signs.
+    /// Simplifies signed addition and subtraction guards, also negated ones, once the operand
+    /// ranges rule out overflow or establish their signs.
     fn normalize_signed_add_comparison(
         &self,
         cx: &mut SymCx,
         expr: &SymBoolExpr,
     ) -> Option<SymBoolExpr> {
+        if let SymBoolExprKind::Not(guard) = expr.kind() {
+            return self.normalize_signed_add_comparison(cx, guard).map(|guard| guard.not(cx));
+        }
         let SymBoolExprKind::Cmp(op, left, right) = expr.kind() else { return None };
         let (sum, base) = match op {
             SymCmpOp::Slt => (left, right),
@@ -3270,7 +3320,8 @@ impl SymExpr {
     }
 
     /// Distributes `self == 0`, or `self != 0` when `nonzero`, over a division, an `ite`, or an OR
-    /// of comparisons.
+    /// of comparisons. Without [`SymCx::split_zero_checks`], an `ite` stays whole unless the check
+    /// decides an arm.
     fn normalize_zero_check_for_solver(
         &self,
         cx: &mut SymCx,
@@ -3334,7 +3385,10 @@ impl SymExpr {
         };
         let then_check = branch(cx, then_expr);
         let else_check = branch(cx, else_expr);
-        if then_check.contains_udiv() || else_check.contains_udiv() {
+        let splits = cx.split_zero_checks
+            || then_check.as_const().is_some()
+            || else_check.as_const().is_some();
+        if !splits || then_check.contains_udiv() || else_check.contains_udiv() {
             cx.record_solver_zero_check(self.clone(), None);
             return None;
         }
@@ -3380,9 +3434,10 @@ impl ConstraintContext {
     }
 
     /// Records which choices and differences in the divisors of `constraint` the context asserts to
-    /// be nonzero. The zero check of a choice, such as the larger of two prices, has one part for
-    /// each arm, and that of `a ^ b` is `a == b`, so neither bounds the word itself. A choice with
-    /// a zero arm, such as EVM's `div(n, d)`, is left out: a nonzero one decides its condition.
+    /// be nonzero. The zero check of a choice with a constant arm, such as a price up to a cap,
+    /// only names the other arm, and that of `a ^ b` is `a == b`, so neither bounds the word
+    /// itself. A choice with a zero arm, such as EVM's `div(n, d)`, is left out: a nonzero one
+    /// decides its condition.
     fn record_nonzero_divisors(&mut self, cx: &mut SymCx, constraint: &SymBoolExpr) {
         if !constraint.contains_hard_arith() {
             return;

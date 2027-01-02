@@ -12,7 +12,9 @@ use foundry_evm::{
         eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
         evm::bsc_p256,
     },
-    inspectors::cheatcodes::{Error, ExpectedCallType, StorageHook, expect_revert_mismatch},
+    inspectors::cheatcodes::{
+        Error, ExpectedCallType, RecordedLogsFilter, StorageHook, expect_revert_mismatch,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -851,6 +853,8 @@ pub(crate) struct PathState {
     /// Return data of each `vm.random*` call on this path, as `svm_returns`.
     pub(crate) random_returns: Vec<SymReturnData>,
     pub(crate) recorded_logs: Option<Vec<SymbolicLog>>,
+    /// Filter of the last `recordLogs` call, which selects the logs in `recorded_logs`.
+    pub(crate) recorded_logs_filter: RecordedLogsFilter,
     /// Bumped by `recordLogs` and `getRecordedLogs*` so open frame checkpoints know the buffer
     /// was reset.
     pub(crate) recorded_logs_generation: u64,
@@ -1033,6 +1037,7 @@ impl PathState {
             svm_returns: Vec::new(),
             random_returns: Vec::new(),
             recorded_logs: None,
+            recorded_logs_filter: RecordedLogsFilter::default(),
             recorded_logs_generation: 0,
             access_record: None,
             root_calldata: None,
@@ -1183,6 +1188,7 @@ impl PathState {
                 })
                 .collect();
             self.recorded_logs = Some(logs);
+            self.recorded_logs_filter = cheats.recorded_logs_filter.clone();
         }
         let mut expected_calls = cheats
             .expected_calls
@@ -1387,6 +1393,7 @@ impl PathState {
         child.storage_hook_active = true;
         child.outer_expected_revert = false;
         child.recorded_logs = None;
+        child.recorded_logs_filter = RecordedLogsFilter::default();
         child.access_record = None;
         child.expected_emits.clear();
         child.expected_calls.clear();
@@ -1403,6 +1410,7 @@ impl PathState {
     /// to it.
     pub(crate) fn restore_storage_hook_state(&mut self, state: &Self) {
         self.recorded_logs = state.recorded_logs.clone();
+        self.recorded_logs_filter = state.recorded_logs_filter.clone();
         self.recorded_logs_generation = state.recorded_logs_generation;
         self.access_record = state.access_record.clone();
         self.expected_emits = state.expected_emits.clone();
@@ -1743,6 +1751,7 @@ impl PathState {
         self.mapping_hook_keccak_preimages =
             std::mem::take(&mut child.mapping_hook_keccak_preimages);
         self.recorded_logs = child.recorded_logs.take();
+        self.recorded_logs_filter = std::mem::take(&mut child.recorded_logs_filter);
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
         self.expected_revert_failed |= child.expected_revert_failed;
@@ -1900,6 +1909,7 @@ impl PathState {
         self.take_inspector_state(&mut reverted);
         self.world.take_snapshots_from(&mut reverted.world);
         self.recorded_logs = reverted.recorded_logs;
+        self.recorded_logs_filter = reverted.recorded_logs_filter;
         self.recorded_logs_generation = reverted.recorded_logs_generation;
         self.discard_failed_call_logs(recorded_logs_len, recorded_logs_generation);
         self.expected_revert = reverted.expected_revert;
@@ -1922,6 +1932,7 @@ impl PathState {
             world,
             pranks,
             recorded_logs,
+            recorded_logs_filter,
             access_record,
             assertion_failed,
             state_snapshot_failure,
@@ -1996,6 +2007,7 @@ impl PathState {
             || *gas_price != before.gas_price
             || *pranks != before.pranks
             || *recorded_logs != before.recorded_logs
+            || *recorded_logs_filter != before.recorded_logs_filter
             || *access_record != before.access_record
             || *assertion_failed != before.assertion_failed
             || *state_snapshot_failure != before.state_snapshot_failure
@@ -3702,18 +3714,64 @@ impl PathState {
         vec![SymExpr::constant(cx, U256::from(mode)), caller.clone(), origin.clone()]
     }
 
-    pub(crate) fn record_log(&mut self, log: SymbolicLog) {
-        if let Some(logs) = &mut self.recorded_logs {
+    /// Returns the condition under which `vm.recordLogs` records a log of `emitter` with the first
+    /// topic `topic`, as [`RecordedLogsFilter::matches`] decides for a concrete one.
+    pub(crate) fn records_log_condition(
+        &self,
+        cx: &mut SymCx,
+        emitter: &SymExpr,
+        topic: Option<&SymExpr>,
+    ) -> SymBoolExpr {
+        if self.recorded_logs.is_none() {
+            return SymBoolExpr::constant(cx, false);
+        }
+        let RecordedLogsFilter { emitters, selectors } = &self.recorded_logs_filter;
+        let mut conditions = Vec::new();
+        if !emitters.is_empty() {
+            let accepted = emitters
+                .iter()
+                .map(|accepted| {
+                    let accepted = SymExpr::constant(cx, address_word(*accepted));
+                    emitter.same_address_condition(cx, &accepted)
+                })
+                .collect();
+            conditions.push(SymBoolExpr::or(cx, accepted));
+        }
+        if !selectors.is_empty() {
+            let accepted = topic
+                .into_iter()
+                .flat_map(|topic| selectors.iter().map(move |selector| (topic, selector)))
+                .map(|(topic, selector)| SymBoolExpr::eq_word_const(cx, topic, (*selector).into()))
+                .collect();
+            conditions.push(SymBoolExpr::or(cx, accepted));
+        }
+        SymBoolExpr::and(cx, conditions)
+    }
+
+    /// Records `log` if `vm.recordLogs` selects it, which a `LOG` opcode has split the path on.
+    pub(crate) fn record_log(
+        &mut self,
+        cx: &mut SymCx,
+        log: SymbolicLog,
+    ) -> Result<(), SymbolicError> {
+        let recorded = self.records_log_condition(cx, &log.emitter, log.topics.first());
+        let recorded = self
+            .constrained_bool(cx, &recorded)
+            .ok_or(SymbolicError::Unsupported("symbolic vm.recordLogs filter match"))?;
+        if recorded && let Some(logs) = &mut self.recorded_logs {
             logs.push(log);
         }
+        Ok(())
     }
 
     /// Returns whether an ether transfer emits a log (EIP-7708) that this path observes, as
-    /// recorded logs and a pending `vm.expectEmit` that it may fill or match do.
+    /// recorded logs whose filter accepts it and a pending `vm.expectEmit` that it may fill or
+    /// match do.
     pub(crate) fn observes_transfer_logs(&self, executor: &ExecutorView<'_>) -> bool {
+        let recorded = self.recorded_logs.is_some()
+            && self.recorded_logs_filter.matches(&SYSTEM_ADDRESS, Some(&EIP7708_TRANSFER_TOPIC));
         executor.spec_id >= SpecId::AMSTERDAM
-            && (self.recorded_logs.is_some()
-                || self.expected_emits.iter().any(ExpectedEmit::may_observe_transfer_log))
+            && (recorded || self.expected_emits.iter().any(ExpectedEmit::may_observe_transfer_log))
     }
 
     pub(crate) fn record_sload(&mut self, address: Address, slot: SymExpr) {

@@ -1,7 +1,8 @@
 //! Cheatcode EVM inspector.
 
 use crate::{
-    Cheatcode, CheatcodesBackend, CheatcodesCore, CheatsConfig, CheatsCtxt, Error, Result,
+    Cheatcode, CheatcodesBackend, CheatcodesCore, CheatsConfig, CheatsCtxt, Error,
+    RecordedLogsFilter, Result,
     Vm::{self, AccountAccess},
     evm::{
         GasRecord, RecordAccess, append_storage_access, mark_account_accesses_reverted,
@@ -277,6 +278,7 @@ struct StorageHookInspectorState {
     recording_accesses: bool,
     mapping_slots: Option<AddressHashMap<MappingSlots>>,
     recorded_logs: Option<Vec<Vm::Log>>,
+    recorded_logs_filter: RecordedLogsFilter,
     recorded_logs_generation: u64,
     mocked_calls: Arc<MockedCalls>,
     mocked_functions: Arc<HashMap<Address, HashMap<Bytes, Address>>>,
@@ -2579,7 +2581,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
 
         // `recordLogs`
-        if let Some(recorded_logs) = &mut self.core.recorded_logs {
+        if let Some(recorded_logs) = &mut self.core.recorded_logs
+            && self.core.recorded_logs_filter.matches(&log.address, log.topics().first())
+        {
             recorded_logs.push(Vm::Log {
                 topics: log.data.topics().to_vec(),
                 data: log.data.data.clone(),
@@ -3559,6 +3563,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             recording_accesses: std::mem::replace(&mut self.recording_accesses, false),
             mapping_slots: self.core.mapping_slots.take(),
             recorded_logs: self.core.recorded_logs.take(),
+            recorded_logs_filter: std::mem::take(&mut self.core.recorded_logs_filter),
             recorded_logs_generation: self.core.recorded_logs_generation,
             mocked_calls: std::mem::take(&mut self.core.mocked_calls),
             mocked_functions: std::mem::take(&mut self.core.mocked_functions),
@@ -3575,6 +3580,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.recording_accesses = state.recording_accesses;
         self.core.mapping_slots = state.mapping_slots;
         self.core.recorded_logs = state.recorded_logs;
+        self.core.recorded_logs_filter = state.recorded_logs_filter;
         self.core.recorded_logs_generation = state.recorded_logs_generation;
         self.core.mocked_calls = state.mocked_calls;
         self.core.mocked_functions = state.mocked_functions;

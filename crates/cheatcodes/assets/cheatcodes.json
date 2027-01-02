@@ -10341,7 +10341,7 @@
     },
     {
       "func": {
-        "id": "recordLogs",
+        "id": "recordLogs_0",
         "description": "Record all the transaction logs. Logs emitted by calls or contract creations that revert or\nhalt are discarded, including reverts expected with `expectRevert`.",
         "declaration": "function recordLogs() external;",
         "visibility": "external",
@@ -10353,6 +10353,26 @@
           175,
           47,
           82
+        ]
+      },
+      "group": "evm",
+      "status": "stable",
+      "safety": "safe"
+    },
+    {
+      "func": {
+        "id": "recordLogs_1",
+        "description": "Records only the transaction logs whose emitter is in `emitters` and whose first topic is in\n`selectors`. An empty `emitters` accepts every emitter, and an empty `selectors` every first\ntopic. As with `recordLogs()`, logs of reverted or halted calls and contract creations are\ndiscarded.\nThe filter stays active until the next `recordLogs` call, also after `getRecordedLogs`.\nThe first topic of an anonymous event is its first indexed argument, not a selector, so an\nanonymous event is recorded if that argument equals one of `selectors`. A log without topics\nis only recorded if `selectors` is empty.",
+        "declaration": "function recordLogs(address[] calldata emitters, bytes32[] calldata selectors) external;",
+        "visibility": "external",
+        "mutability": "",
+        "signature": "recordLogs(address[],bytes32[])",
+        "selector": "0x494910b2",
+        "selectorBytes": [
+          73,
+          73,
+          16,
+          178
         ]
       },
       "group": "evm",

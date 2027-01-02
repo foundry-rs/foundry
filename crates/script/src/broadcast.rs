@@ -6,7 +6,7 @@ use crate::{
     owner_approvals::{self, OfflineOwners},
     progress::ScriptProgress,
     receipts::{format_fees_paid, is_mined_receipt_for},
-    recovery::{AttemptKind, DelegatedStatus},
+    recovery::{AttemptKind, DelegatedStatus, RESUME_SEQUENCE_HINT, SignedPayload},
     sequence::{
         DelegatedResolution, ScriptSequenceKind, completed_transaction_prefix, operation_ordinal,
     },
@@ -1178,6 +1178,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             self.args.confirmations,
         );
 
+        // RPC changes split a chain into sequences, but an unmined lane nonce is still reserved.
+        let mut used_lane_nonces = HashMap::<_, _>::default();
         for i in 0..self.sequence.sequences().len() {
             let mut missing_receipt = false;
             // In multichain runs, errors from a sequence are prefixed with its chain.
@@ -1306,7 +1308,16 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     // lane nonces of transactions signed earlier that may not have landed yet. A
                     // lane nonce used twice is rejected before anything is sent.
                     let mut lane_nonces = HashMap::<(Address, U256), u64>::default();
-                    let mut used_lane_nonces = HashSet::<(Address, U256, u64)>::default();
+                    let mut reserve_lane_nonce = |index, from, key, nonce| -> Result<()> {
+                        let lane = (sequence_chain, from, key, nonce);
+                        if let Some((previous, _)) = used_lane_nonces.insert(lane, (i, index)) {
+                            let hint = if previous == i { "" } else { RESUME_SEQUENCE_HINT };
+                            bail!(
+                                "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses{hint}"
+                            );
+                        }
+                        Ok(())
+                    };
                     let mut transactions = Vec::with_capacity(remaining_indices.len());
                     for index in remaining_indices {
                         let tx_with_metadata = &sequence.transactions[index];
@@ -1329,11 +1340,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             && is_lane_nonce_key(key)
                         {
                             let nonce = request.nonce().unwrap_or_default();
-                            if !used_lane_nonces.insert((from, key, nonce)) {
-                                bail!(
-                                    "transaction {index} reuses nonce {nonce} of Tempo nonce key {key} from {from}, which an earlier transaction of this script already uses"
-                                );
-                            }
+                            reserve_lane_nonce(index, from, key, nonce)?;
                             let next = nonce + 1;
                             lane_nonces
                                 .entry((from, key))
@@ -1389,8 +1396,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                             lane_nonce(provider.as_ref(), from, key).await?,
                                         ),
                                     };
+                                    reserve_lane_nonce(index, from, key, *next)?;
                                     tx.set_nonce(*next);
-                                    used_lane_nonces.insert((from, key, *next));
                                     *next += 1;
                                 }
 
@@ -1498,10 +1505,19 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     )
                                     .await?;
                                 if let PreparedTransaction::Raw(payload, hash) = &mut kind {
+                                    let signed =
+                                        SignedPayload { payload: payload.clone(), hash: *hash };
+                                    signed
+                                        .ensure_distinct_receipt(
+                                            self.sequence.sequences(),
+                                            i,
+                                            &self.script_config.evm_opts,
+                                        )
+                                        .await?;
                                     *hash = self.sequence.persist_signed_payload(
                                         i,
                                         *index,
-                                        payload.clone(),
+                                        signed.payload,
                                         tempo_hardfork
                                             .is_none_or(|fork| fork >= TempoHardfork::T1B),
                                     )?;
@@ -1721,6 +1737,11 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             if missing_receipt {
                 break;
             }
+            // Independent nodes can share a chain ID. Only outstanding operations reserve a
+            // nonce across sequences, even if polling returned without a receipt.
+            used_lane_nonces.retain(|_, &mut (s, index)| {
+                s != i || !is_operation_completed(&self.sequence, s, index)
+            });
         }
 
         // A saved attempt may already have been submitted even if it has no recorded hash.

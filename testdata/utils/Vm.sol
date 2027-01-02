@@ -509,6 +509,7 @@ interface Vm {
     function readLink(string calldata linkPath) external view returns (string memory targetPath);
     function record() external;
     function recordLogs() external;
+    function recordLogs(address[] calldata emitters, bytes32[] calldata selectors) external;
     function registerMappingSstoreHook(address target, bytes32 rootSlot, bytes4 callback) external;
     function registerSloadHook(address target, bytes4 callback) external;
     function registerSstoreHook(address target, bytes4 callback) external;

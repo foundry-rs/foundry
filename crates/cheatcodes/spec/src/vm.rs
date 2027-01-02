@@ -1245,6 +1245,19 @@ interface Vm {
     #[cheatcode(group = Evm, safety = Safe)]
     function recordLogs() external;
 
+    /// Records only the transaction logs whose emitter is in `emitters` and whose first topic is in
+    /// `selectors`. An empty `emitters` accepts every emitter, and an empty `selectors` every first
+    /// topic. As with `recordLogs()`, logs of reverted or halted calls and contract creations are
+    /// discarded.
+    ///
+    /// The filter stays active until the next `recordLogs` call, also after `getRecordedLogs`.
+    ///
+    /// The first topic of an anonymous event is its first indexed argument, not a selector, so an
+    /// anonymous event is recorded if that argument equals one of `selectors`. A log without topics
+    /// is only recorded if `selectors` is empty.
+    #[cheatcode(group = Evm, safety = Safe)]
+    function recordLogs(address[] calldata emitters, bytes32[] calldata selectors) external;
+
     /// Gets all the recorded logs.
     #[cheatcode(group = Evm, safety = Safe)]
     function getRecordedLogs() external view returns (Log[] memory logs);
