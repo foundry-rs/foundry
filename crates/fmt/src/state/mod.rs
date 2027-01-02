@@ -1147,6 +1147,8 @@ impl<'sess> State<'sess, '_> {
         if let Some(snip) = self.snippet(span) {
             // `prev` is the previous line, or only the end of a comment that ends it.
             let (mut size, mut prev, mut prev_needs_space) = (0, "", false);
+            // The last code before the current position, without the comments behind it.
+            let mut prev_code = "";
             let (mut in_block_comment, mut quote) = (false, None);
             let (mut is_ternary, mut has_broken_delimiters) = (false, false);
 
@@ -1159,7 +1161,9 @@ impl<'sess> State<'sess, '_> {
 
                 let is_comment = !in_block_comment && starts_with_comment(line);
                 if prev_needs_space
-                    || (is_comment || prev == "*/") && has_space_beside_comment(prev, line)
+                    || (is_comment || prev == "*/")
+                        && has_space_beside_comment(prev, line)
+                        && !are_comments_moved(prev_code, line, is_ternary)
                 {
                     size += 1;
                 } else if !prev.is_empty()
@@ -1199,14 +1203,23 @@ impl<'sess> State<'sess, '_> {
                     if in_comment {
                         search = rest.trim_start();
                         size += text.len() + 2;
-                        size += usize::from(has_space_beside_comment("*/", search));
+                        size += usize::from(
+                            has_space_beside_comment("*/", search)
+                                && !are_comments_moved(prev_code, search, is_ternary),
+                        );
                     } else {
                         let text = text.trim_end();
                         search = rest;
                         size += text.len() + 2;
                         size += usize::from(has_space_beside_comment(text, "/*"));
+                        if !text.is_empty() {
+                            prev_code = text;
+                        }
                     }
                     in_comment = !in_comment;
+                }
+                if !in_comment && !search.is_empty() {
+                    prev_code = search;
                 }
                 size = (size + search.len()).saturating_add_signed(brace_delta);
 
@@ -2450,6 +2463,15 @@ fn has_space_beside_comment(before: &str, after: &str) -> bool {
         && !after.is_empty()
         && !before.ends_with(['(', '[', '{'])
         && !after.starts_with([')', ']', '}', ',', ';'])
+}
+
+/// Returns whether the comments between two parts of an expression are printed behind the
+/// punctuation that starts the second one, like the ones in `f /* c */ ({a /* c */ : b})`.
+fn are_comments_moved(before: &str, after: &str, is_ternary: bool) -> bool {
+    let is_after_operand =
+        before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | ')' | ']' | '}'));
+    after.starts_with(':') && !is_ternary
+        || after.starts_with(['(', '[', '{']) && !after.starts_with("[]") && is_after_operand
 }
 
 /// Returns `true` if a tool reads the comment as an instruction, which a line break would cut.

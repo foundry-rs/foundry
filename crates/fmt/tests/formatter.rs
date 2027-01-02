@@ -6892,3 +6892,23 @@ fn comments_before_disabled_statements_start_their_line() {
         }
     }
 }
+
+#[test]
+fn moved_comments_are_measured_where_they_go() {
+    let source = r#"contract C {
+    function f() external {
+        (bool success, bytes memory result) = target.call /* c */ {value: amount}("");
+        (bool success, bytes memory result) = target.call{value /* c */ : amount}("");
+        (bool success, bytes memory result) = target.call
+            /* c */ (firstArgument);
+        (bool success, bytes memory result) = values /* c */ [firstArgument][second];
+    }
+}
+"#;
+    for line_length in 40..=110 {
+        let config = FormatterConfig { line_length, ..Default::default() };
+        // This also checks the next run.
+        let formatted = format(source, Path::new("test.sol"), Arc::new(config));
+        assert_eof(&formatted);
+    }
+}
